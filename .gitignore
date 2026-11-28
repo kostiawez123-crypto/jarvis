@@ -1,0 +1,21 @@
+
+secrets.json
+
+# Локальная память и временные файлы ассистента
+jarvis_memory.json
+demo_memory.json
+*.tmp
+
+# Логи приложения
+logs/
+*.log
+
+# Локальные весовые модели TTS
+models/
+
+# Кэш Python и виртуальные окружения
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/

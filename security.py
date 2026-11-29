@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 from enum import IntEnum
 from pathlib import Path
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import config
 from logger import get_logger
@@ -25,6 +27,7 @@ CLI_HITLHandler = Callable[[str], bool]
 _HITL_LOCK = threading.RLock()
 _hitl_handler: HITLHandler | None = None
 _cli_hitl_handler: CLI_HITLHandler | None = None
+_HITL_CHANNEL: contextvars.ContextVar[str | None] = contextvars.ContextVar("hitl_channel", default=None)
 
 _CLI_CONFIRM_WORDS: frozenset[str] = frozenset({
     "да",
@@ -215,6 +218,21 @@ def get_cli_hitl_handler() -> CLI_HITLHandler | None:
         return _cli_hitl_handler
 
 
+def get_hitl_channel() -> str | None:
+    """Возвращает текущий источник команды ('cli', 'voice' или None)."""
+    return _HITL_CHANNEL.get()
+
+
+@contextmanager
+def hitl_channel_context(channel: str | None) -> Iterator[None]:
+    """Устанавливает источник команды ('cli' или 'voice') для текущего контекста выполнения."""
+    token = _HITL_CHANNEL.set(channel)
+    try:
+        yield
+    finally:
+        _HITL_CHANNEL.reset(token)
+
+
 def prompt_cli_confirmation(action_desc: str) -> bool:
     """Синхронно запрашивает подтверждение действия Уровня 2 в консоли."""
     try:
@@ -328,10 +346,50 @@ def execute_through_security_gate(
             )
 
     if level == SecurityLevel.CRITICAL:
+        channel = get_hitl_channel()
         voice_handler = get_hitl_handler()
         cli_handler = confirm_fn if confirm_fn is not None else get_cli_hitl_handler()
 
-        if voice_handler is not None:
+        use_cli = channel == "cli" or (channel is None and voice_handler is None and cli_handler is not None)
+        use_voice = channel == "voice" or (channel is None and voice_handler is not None)
+
+        if use_cli:
+            if cli_handler is None:
+                logger.warning(
+                    "[Security Gate | Уровень 2 | CLI HITL] Отказано (CLI-канал не зарегистрирован): %s(%s)",
+                    func_name,
+                    accepted_args,
+                )
+                return (
+                    f"Отказано шлюзом безопасности: действие «{action_desc}» требует подтверждения в консоли, "
+                    "но консольный канал подтверждения недоступен.",
+                    False,
+                )
+            logger.warning(
+                "[Security Gate | Уровень 2 | CLI HITL] Запрос консольного подтверждения: %s",
+                action_desc,
+            )
+            try:
+                approved = bool(cli_handler(action_desc))
+            except Exception:
+                logger.exception("[Security Gate | CLI HITL] Сбой консольного обработчика подтверждения")
+                approved = False
+
+            if not approved:
+                logger.info("[Security Gate | Уровень 2 | CLI HITL] Пользователь отклонил действие: %s", action_desc)
+                return f"Пользователь отклонил действие: {action_desc}.", False
+        elif use_voice:
+            if voice_handler is None:
+                logger.warning(
+                    "[Security Gate | Уровень 2 | HITL] Отказано (голосовой канал недоступен): %s(%s)",
+                    func_name,
+                    accepted_args,
+                )
+                return (
+                    f"Отказано шлюзом безопасности: действие «{action_desc}» требует голосового подтверждения, "
+                    "но голосовой канал подтверждения недоступен.",
+                    False,
+                )
             logger.warning(
                 "[Security Gate | Уровень 2 | HITL] Запрос голосового подтверждения (%s сек.): %s",
                 int(config.HITL_TIMEOUT_SEC),
@@ -350,20 +408,6 @@ def execute_through_security_gate(
                     f"{action_desc}.",
                     False,
                 )
-        elif cli_handler is not None:
-            logger.warning(
-                "[Security Gate | Уровень 2 | CLI HITL] Запрос консольного подтверждения: %s",
-                action_desc,
-            )
-            try:
-                approved = bool(cli_handler(action_desc))
-            except Exception:
-                logger.exception("[Security Gate | CLI HITL] Сбой консольного обработчика подтверждения")
-                approved = False
-
-            if not approved:
-                logger.info("[Security Gate | Уровень 2 | CLI HITL] Пользователь отклонил действие: %s", action_desc)
-                return f"Пользователь отклонил действие: {action_desc}.", False
         else:
             logger.warning(
                 "[Security Gate | Уровень 2] Отказано (нет доступного HITL-канала): %s(%s)",

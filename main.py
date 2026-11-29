@@ -22,7 +22,7 @@ from typing import Callable
 
 import config
 from logger import get_logger, install_global_exception_hooks, redact_secrets, setup_logging
-from security import prompt_cli_confirmation, register_cli_hitl_handler
+from security import hitl_channel_context, prompt_cli_confirmation, register_cli_hitl_handler
 
 setup_logging()
 install_global_exception_hooks()
@@ -271,33 +271,35 @@ class JarvisAssistant:
         return self.ask_ai(command, on_token=on_token)
 
     def _text_loop(self) -> None:
+        register_cli_hitl_handler(prompt_cli_confirmation)
         try:
-            while not self.should_exit:
-                command = input(f"{self.data['name']} > ").strip()
-                if not command:
-                    continue
-                try:
-                    if self._voice_loop is not None:
-                        self._voice_loop.interrupt()
-                        stream_buf = self._voice_loop.create_stream_buffer()
-                        reply = self.handle_command(command, on_token=stream_buf.push)
-                        stream_buf.flush()
-                        if reply and reply.lstrip().startswith(ERROR_PREFIXES):
+            with hitl_channel_context("cli"):
+                while not self.should_exit:
+                    command = input(f"{self.data['name']} > ").strip()
+                    if not command:
+                        continue
+                    try:
+                        if self._voice_loop is not None:
                             self._voice_loop.interrupt()
-                            self._voice_loop.speak(_filter_reply_for_tts(reply))
-                        elif reply and not stream_buf.emitted_any:
-                            self._voice_loop.speak(_filter_reply_for_tts(reply))
-                        if self.should_exit:
-                            self._voice_loop.wait_until_spoken(timeout=6.0)
-                    else:
-                        self.handle_command(command)
-                except Exception as exc:
-                    safe_err = redact_secrets(str(exc))
-                    print(f"[Техническая ошибка текстового цикла | {type(exc).__name__}] {safe_err}", flush=True)
-                    logger.exception("Внутренняя ошибка при обработке текстовой команды")
-                    if self._voice_loop is not None:
-                        self._voice_loop.interrupt()
-                        self._voice_loop.speak(TTS_TECH_ERROR_PHRASE)
+                            stream_buf = self._voice_loop.create_stream_buffer()
+                            reply = self.handle_command(command, on_token=stream_buf.push)
+                            stream_buf.flush()
+                            if reply and reply.lstrip().startswith(ERROR_PREFIXES):
+                                self._voice_loop.interrupt()
+                                self._voice_loop.speak(_filter_reply_for_tts(reply))
+                            elif reply and not stream_buf.emitted_any:
+                                self._voice_loop.speak(_filter_reply_for_tts(reply))
+                            if self.should_exit:
+                                self._voice_loop.wait_until_spoken(timeout=6.0)
+                        else:
+                            self.handle_command(command)
+                    except Exception as exc:
+                        safe_err = redact_secrets(str(exc))
+                        print(f"[Техническая ошибка текстового цикла | {type(exc).__name__}] {safe_err}", flush=True)
+                        logger.exception("Внутренняя ошибка при обработке текстовой команды")
+                        if self._voice_loop is not None:
+                            self._voice_loop.interrupt()
+                            self._voice_loop.speak(TTS_TECH_ERROR_PHRASE)
         except (EOFError, KeyboardInterrupt, RuntimeError, OSError):
             pass
         finally:

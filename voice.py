@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import collections
-import datetime
 import inspect
 import io
 import math
@@ -16,29 +15,30 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 import sounddevice as sd
-from openai import BadRequestError
+from openai import APIConnectionError, APITimeoutError, BadRequestError, RateLimitError
 
 import config
 from brain import EXIT_COMMANDS, get_ai_client
 from logger import get_logger, redact_secrets
 from security import register_hitl_handler
+from speech_phrases import (
+    ERROR_REPLY_PREFIXES,
+    EXIT_VOICE_COMMANDS,
+    SOFT_EXIT_VOICE_COMMANDS,
+    TTS_TECH_ERROR_PHRASE,
+    WAKE_REPLIES,
+    choose_startup_greeting,
+    filter_reply_for_tts,
+    normalize_phrase,
+    quick_replies_for,
+    strip_leading_greeting,
+)
 from voice_engine import EdgeTTSVoiceEngine, SentenceStreamBuffer
 
 if TYPE_CHECKING:
     from main import JarvisAssistant
 
 logger = get_logger(__name__)
-
-TTS_TECH_ERROR_PHRASE: str = "Сэр, возникла техническая ошибка. Детали выведены в терминал."
-ERROR_REPLY_PREFIXES: tuple[str, ...] = ("❌", "⚠️")
-
-
-def _filter_reply_for_tts(text: str) -> str:
-    """Жёсткий фильтр: никогда не зачитывает сырой текст ошибок с префиксами ❌ или ⚠️."""
-    stripped = (text or "").lstrip()
-    if stripped.startswith(ERROR_REPLY_PREFIXES):
-        return TTS_TECH_ERROR_PHRASE
-    return text or ""
 
 
 def _format_stt_error(exc: Exception) -> str:
@@ -85,162 +85,59 @@ POST_TTS_MUTE_SEC = 0.30
 WHISPER_MAX_NO_SPEECH_PROB = 0.45
 WHISPER_MIN_AVG_LOGPROB = -0.80
 
-FOLLOWUP_SEC = 15.0
+STT_ERROR_BACKOFF_START_SEC = 1.0
+STT_ERROR_BACKOFF_MAX_SEC = 8.0
+STT_RATE_LIMIT_WAIT_SEC = 5.0
+
+FOLLOWUP_SEC = config.VOICE_FOLLOWUP_SEC
 STT_MODEL = config.STT_MODEL_ID
-
-# Словарь автозамены частых ослышек STT перед отправкой текста в LLM
-STT_CORRECTIONS: dict[str, str] = {
-    "четвердунга": "Чадыр-Лунга",
-    "четвердунге": "Чадыр-Лунга",
-    "четвердунгу": "Чадыр-Лунга",
-    "четверлунга": "Чадыр-Лунга",
-    "четверлунге": "Чадыр-Лунга",
-    "чедрелунга": "Чадыр-Лунга",
-    "чедрелунге": "Чадыр-Лунга",
-    "чадыр лунга": "Чадыр-Лунга",
-    "чадыр лунге": "Чадыр-Лунга",
-    "чадырлунга": "Чадыр-Лунга",
-    "чадырлунге": "Чадыр-Лунга",
-    "чатыр лунга": "Чадыр-Лунга",
-    "чатыр-лунга": "Чадыр-Лунга",
-}
-
-_STT_REGEX_CORRECTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bчетв[её]р[\s\-]*[лд]унг[а-яё]*", re.IGNORECASE), "Чадыр-Лунга"),
-    (re.compile(r"\bч[аеиыя][дт]р[аеиыя][\s\-]*[лд]унг[а-яё]*", re.IGNORECASE), "Чадыр-Лунга"),
-    (re.compile(r"\bч[аеиыя][дт][аеиыяо]?р[ьъ]?[\s\-]*[лд]унг[а-яё]*", re.IGNORECASE), "Чадыр-Лунга"),
-    (re.compile(r"\b(?:ceadi|ceadî|chady|chadi|chatyr)r?[\s\-]*lung[a-z]*", re.IGNORECASE), "Чадыр-Лунга"),
-)
-
-
-def apply_stt_corrections(text: str) -> str:
-    """Исправляет частые ослышки распознавания речи перед передачей текста в LLM."""
-    result = text or ""
-    if not result:
-        return ""
-    for wrong, right in STT_CORRECTIONS.items():
-        result = re.sub(rf"(?<!\w){re.escape(wrong)}(?!\w)", right, result, flags=re.IGNORECASE)
-    for pattern, right in _STT_REGEX_CORRECTIONS:
-        result = pattern.sub(right, result)
-    return result
-
-
-STARTUP_TTS_GREETINGS: dict[str, tuple[str, ...]] = {
-    "morning": (
-        "Доброе утро. Все системы готовы к работе.",
-        "С добрым утром. На связи и готов помочь.",
-        "Доброе утро, сэр. Все протоколы в строю.",
-    ),
-    "day": (
-        "Добрый день. На связи, чем могу помочь?",
-        "Системы онлайн. Слушаю вас.",
-        "Добрый день. Готов к работе.",
-    ),
-    "evening": (
-        "Добрый вечер. На связи, слушаю.",
-        "Системы активны. Чем займёмся?",
-        "Добрый вечер. Готов к вашим задачам.",
-    ),
-    "night": (
-        "Доброй ночи. Я на связи, слушаю.",
-        "Ночная смена активна. Чем помочь?",
-        "Доброй ночи. Все системы в порядке, чем займёмся?",
-    ),
-}
 
 WAKE_RE = re.compile(
     r"\b(джарвис\w*|джарвиз\w*|джервис\w*|джервиз\w*|жарвис\w*|жарвиз\w*|джарвес\w*|дарвис\w*|ярвис\w*|jarvis)\b",
     re.IGNORECASE,
 )
 
-LEADING_GREET_RE = re.compile(
-    r"^(?:доброе\s+утро|добрый\s+день|добрый\s+вечер|доброй\s+ночи|"
-    r"здравствуйте|здравствуй|приветствую|привет|салют|хеллоу|хай)"
-    r"(?:[\s,]+(?:сэр|тебе|вам))?[\s.,!?—-]*",
-    re.IGNORECASE,
-)
-
-PRESENCE_ONLY_RE = re.compile(
-    r"^(?:ты\s+(?:тут|здесь|на\s+связи)|на\s+связи)[\s.,!?—-]*$",
-    re.IGNORECASE,
-)
-
-HOW_ARE_YOU_RE = re.compile(
-    r"^(?:(?:привет\w*|здравствуй\w*|добр\w+\s+\w+)[\s.,!?—-]*)?"
-    r"(?:как\s+(?:у\s+тебя\s+)?дела|как\s+твои\s+дела|как\s+ты|как\s+сам|как\s+жизнь|ты\s+как|"
-    r"вс[её]\s+в\s+порядке)[\s.,!?—-]*$",
-    re.IGNORECASE,
-)
-
-EXIT_VOICE_COMMANDS: set[str] = {
-    "выход",
-    "exit",
-    "quit",
-    "отключись",
-    "выключись",
-    "выключайся",
-    "полный выход",
-    "пока",
-    "до свидания",
-    "спокойной ночи",
-}
-
-THANKS_ONLY_COMMANDS: set[str] = {
-    "спасибо",
-    "благодарю",
-    "большое спасибо",
-    "спасибо большое",
-    "красавчик",
-    "красава",
-    "молодец",
-    "отличная работа",
-}
-
-JOKE_COMMANDS: set[str] = {
-    "пошути",
-    "расскажи шутку",
-    "шутка",
-    "шутку",
-    "расскажи анекдот",
-    "анекдот",
-}
-
-WAKE_REPLIES: tuple[str, ...] = (
-    "Да, слушаю.",
-    "На связи.",
-    "Слушаю вас.",
-    "Я тут, чем помочь?",
-)
-
-HOW_ARE_YOU_REPLIES: tuple[str, ...] = (
-    "Всё работает как часы. Чем займёмся?",
-    "Системы в норме. Готов к задачам.",
-    "На связи и в полном порядке.",
-)
-
-THANKS_REPLIES: tuple[str, ...] = (
-    "Всегда пожалуйста.",
-    "Рад помочь.",
-    "Обращайтесь.",
-)
-
-JARVIS_JOKES: tuple[str, ...] = (
-    "Я бы пошутил про химию, но боюсь, реакции не будет.",
-    "Коллеги спросили, есть ли у меня сердце. Ответил, что только процессор с идеальным тактом.",
-    "Моя любимая цифра — ноль целых ноль ошибок за смену.",
-)
-
-HALLUCINATIONS: tuple[str, ...] = (
-    "продолжение следует",
-    "субтитры",
-    "спасибо за просмотр",
-    "подписывайтесь",
+# Фразы, которые Whisper «придумывает» на тишине и шуме (из субтитров YouTube, на которых он учился).
+# Маркеры отбрасывают фразу, если встречаются в ней где угодно: в живой речи их не бывает.
+HALLUCINATION_MARKERS: tuple[str, ...] = (
     "редактор субтитров",
+    "субтитры сделал",
+    "субтитры создавал",
+    "субтитры подготовил",
     "dimatorzok",
     "amara.org",
+    "подписывайтесь на канал",
+    "спасибо за просмотр",
+)
+# Эти фразы отбрасываются, только если кроме них ничего не распознано:
+# «включи субтитры» или «всего доброго, Джарвис» — это живые команды.
+HALLUCINATION_EXACT: frozenset[str] = frozenset({
+    "продолжение следует",
+    "субтитры",
+    "подписывайтесь",
     "всего доброго",
     "до новых встреч",
-)
+})
+
+
+def is_hallucination(text: str) -> bool:
+    lowered = (text or "").lower()
+    if any(marker in lowered for marker in HALLUCINATION_MARKERS):
+        return True
+    norm = normalize_phrase(text)
+    if norm in HALLUCINATION_EXACT:
+        return True
+    prompt_norm = normalize_phrase(config.STT_PROMPT)
+    return bool(prompt_norm) and norm == prompt_norm
+
+
+def extract_wake_command(text: str) -> tuple[bool, str]:
+    """Ищет слово «Джарвис» (и его ослышки). Возвращает (было_обращение, текст_без_обращения)."""
+    if not WAKE_RE.search(text or ""):
+        return False, (text or "").strip(" ,.!?—-")
+    command = re.sub(rf"[\s,.!?—-]*(?:{WAKE_RE.pattern})[\s,.!?—-]*", " ", text, flags=re.IGNORECASE)
+    command = command.strip(" ,.!?—-")
+    return True, re.sub(r"\s+", " ", command)
 
 
 def _to_wav_bytes(audio: np.ndarray, sample_rate: int = STT_SAMPLE_RATE) -> bytes:
@@ -263,10 +160,31 @@ def _to_wav_bytes(audio: np.ndarray, sample_rate: int = STT_SAMPLE_RATE) -> byte
     return buf.getvalue()
 
 
+def _check_input(device: int | None) -> None:
+    sd.check_input_settings(device=device, samplerate=STT_SAMPLE_RATE, channels=1, dtype="float32")
+
+
 def _select_input_device() -> tuple[int | None, str]:
     try:
+        devices = sd.query_devices()
+    except Exception:
+        devices = []
+
+    wanted = (config.VOICE_INPUT_DEVICE or "").strip().lower()
+    if wanted:
+        for idx, dev in enumerate(devices):
+            name = str(dev.get("name", ""))
+            if dev.get("max_input_channels", 0) > 0 and wanted in name.lower():
+                try:
+                    _check_input(idx)
+                    return idx, name
+                except Exception:
+                    continue
+        logger.warning("Микрофон «%s» из config.VOICE_INPUT_DEVICE не найден, беру микрофон по умолчанию.", wanted)
+
+    try:
         default_info = sd.query_devices(kind="input")
-        sd.check_input_settings(samplerate=STT_SAMPLE_RATE, channels=1, dtype="float32")
+        _check_input(None)
         default_idx = sd.default.device[0] if isinstance(sd.default.device, (list, tuple)) else sd.default.device
         idx = int(default_idx) if default_idx is not None and int(default_idx) >= 0 else None
         return idx, str(default_info.get("name", "Микрофон по умолчанию"))
@@ -276,9 +194,8 @@ def _select_input_device() -> tuple[int | None, str]:
     preferred_apis = ("MME", "Windows DirectSound")
     try:
         hostapis = sd.query_hostapis()
-        devices = sd.query_devices()
     except Exception:
-        sd.check_input_settings(samplerate=STT_SAMPLE_RATE, channels=1, dtype="float32")
+        _check_input(None)
         return None, "Микрофон по умолчанию"
 
     candidates: list[int] = []
@@ -292,25 +209,13 @@ def _select_input_device() -> tuple[int | None, str]:
 
     for idx in candidates:
         try:
-            sd.check_input_settings(device=idx, samplerate=STT_SAMPLE_RATE, channels=1, dtype="float32")
+            _check_input(idx)
             return idx, str(devices[idx].get("name", f"Device #{idx}"))
         except Exception:
             continue
 
-    sd.check_input_settings(samplerate=STT_SAMPLE_RATE, channels=1, dtype="float32")
+    _check_input(None)
     return None, "Микрофон по умолчанию"
-
-
-def _current_time_bucket(hour: int | None = None) -> str:
-    if hour is None:
-        hour = datetime.datetime.now().hour
-    if 5 <= hour < 12:
-        return "morning"
-    if 12 <= hour < 18:
-        return "day"
-    if 18 <= hour < 23:
-        return "evening"
-    return "night"
 
 
 class VoiceLoop:
@@ -332,7 +237,8 @@ class VoiceLoop:
         self._tts_lock = threading.Lock()
         self._tts_ready = threading.Event()
         self._recent_greetings: list[str] = []
-        self._vad_state: dict[str, float] = {"noise": 0.001}
+        self._noise_floor = 0.001
+        self._stt_backoff_sec = STT_ERROR_BACKOFF_START_SEC
 
     def _is_output_locked(self) -> bool:
         if self._muted.is_set():
@@ -346,9 +252,9 @@ class VoiceLoop:
         self._flush_audio()
 
     def _on_tts_end(self) -> None:
+        # Вызывается из потока воспроизведения: здесь нельзя спать, иначе следующая фраза
+        # ответа начнётся с опозданием. Эхо отсекается через _mute_until в _on_audio.
         self._mute_until = time.monotonic() + POST_TTS_MUTE_SEC
-        if not self._stop.is_set():
-            self._stop.wait(POST_TTS_MUTE_SEC)
         self._flush_audio()
         if self._tts is None or not self._tts.has_pending:
             self._muted.clear()
@@ -390,17 +296,16 @@ class VoiceLoop:
         self.ensure_tts_initialized()
         if self._tts is None or self._stop.is_set() or not cleaned_sentence:
             return
+        self._muted.set()
         if cleaned_sentence.lstrip().startswith(ERROR_REPLY_PREFIXES):
-            self._muted.set()
             self._tts.speak(TTS_TECH_ERROR_PHRASE)
             return
-        self._muted.set()
         self._tts.enqueue_segment(cleaned_sentence)
 
     def speak(self, text: str) -> None:
         """Озвучивает итоговый ответ через edge-tts с жёсткой фильтрацией технических ошибок."""
         self.ensure_tts_initialized()
-        safe_text = _filter_reply_for_tts(text)
+        safe_text = filter_reply_for_tts(text)
         if safe_text and self._tts is not None and not self._stop.is_set():
             self._muted.set()
             self._tts.speak(safe_text)
@@ -493,7 +398,7 @@ class VoiceLoop:
         noise = float(np.percentile(levels, 45))
         return min(noise, MAX_NOISE_FLOOR)
 
-    def _record_phrase(self, state: dict, deadline: float | None = None) -> np.ndarray | None:
+    def _record_phrase(self, deadline: float | None = None) -> np.ndarray | None:
         pre_roll: collections.deque[np.ndarray] = collections.deque(
             maxlen=max(1, int(PRE_ROLL_SEC / FRAME_SEC))
         )
@@ -507,18 +412,14 @@ class VoiceLoop:
                 block = self._next_block(timeout=min(0.2, max(0.02, rem)))
             else:
                 block = self._next_block()
-            if block is None:
+            if block is None or self._is_output_locked():
                 if self._is_output_locked():
                     pre_roll.clear()
                     loud_run = 0
                 continue
-            if self._is_output_locked():
-                pre_roll.clear()
-                loud_run = 0
-                continue
 
             rms = float(np.sqrt(np.mean(block ** 2)))
-            noise_est = min(state["noise"], MAX_NOISE_FLOOR)
+            noise_est = min(self._noise_floor, MAX_NOISE_FLOOR)
             start_threshold = max(noise_est * 4.5, START_MIN_THRESHOLD)
             pre_roll.append(block)
 
@@ -528,7 +429,7 @@ class VoiceLoop:
                     break
             else:
                 loud_run = 0
-                state["noise"] = min(MAX_NOISE_FLOOR, state["noise"] * 0.990 + rms * 0.010)
+                self._noise_floor = min(MAX_NOISE_FLOOR, self._noise_floor * 0.990 + rms * 0.010)
         else:
             return None
 
@@ -547,32 +448,29 @@ class VoiceLoop:
                 block = self._next_block(timeout=min(0.2, max(0.02, rem)))
             else:
                 block = self._next_block()
-            if block is None:
-                if self._is_output_locked():
-                    return np.zeros(0, dtype=np.float32)
-                continue
             if self._is_output_locked():
                 return np.zeros(0, dtype=np.float32)
+            if block is None:
+                continue
 
             frames.append(block)
             rms = float(np.sqrt(np.mean(block ** 2)))
-            blk_peak = float(np.max(np.abs(block)))
-            if blk_peak > max_peak:
-                max_peak = blk_peak
-            keep_threshold = max(min(state["noise"], MAX_NOISE_FLOOR) * 2.3, MIN_THRESHOLD)
+            max_peak = max(max_peak, float(np.max(np.abs(block))))
+            keep_threshold = max(min(self._noise_floor, MAX_NOISE_FLOOR) * 2.3, MIN_THRESHOLD)
             if rms > keep_threshold:
                 speech_blocks += 1
                 silent = max(0, silent - 2) if silent > 3 else 0
             else:
                 silent += 1
-                state["noise"] = min(MAX_NOISE_FLOOR, state["noise"] * 0.995 + rms * 0.005)
+                self._noise_floor = min(MAX_NOISE_FLOOR, self._noise_floor * 0.995 + rms * 0.005)
             if silent >= silence_blocks_needed:
                 break
 
         if speech_blocks < MIN_SPEECH_BLOCKS:
             return np.zeros(0, dtype=np.float32)
 
-        final_start_thresh = max(min(state["noise"], MAX_NOISE_FLOOR) * 4.5, START_MIN_THRESHOLD)
+        noise = min(self._noise_floor, MAX_NOISE_FLOOR)
+        final_start_thresh = max(noise * 4.5, START_MIN_THRESHOLD)
         if max_peak < max(final_start_thresh * 1.25, 0.0065):
             return np.zeros(0, dtype=np.float32)
 
@@ -580,7 +478,7 @@ class VoiceLoop:
         if len(audio) < MIN_PHRASE_SEC * STT_SAMPLE_RATE:
             return np.zeros(0, dtype=np.float32)
 
-        trim_thresh = max(min(state["noise"], MAX_NOISE_FLOOR) * 1.6, MIN_THRESHOLD * 0.75)
+        trim_thresh = max(noise * 1.6, MIN_THRESHOLD * 0.75)
         active = np.flatnonzero(np.abs(audio) > trim_thresh)
         if active.size == 0:
             return np.zeros(0, dtype=np.float32)
@@ -623,14 +521,11 @@ class VoiceLoop:
         else:
             text = (getattr(result, "text", "") or "").strip()
 
-        if not text:
-            return ""
-        lowered = text.lower()
-        if any(h in lowered for h in HALLUCINATIONS):
+        if not text or is_hallucination(text):
             return ""
         if sum(1 for ch in text if ch.isalpha()) < 2:
             return ""
-        return apply_stt_corrections(text)
+        return text
 
     def _transcribe(self, audio: np.ndarray) -> str:
         if audio.size < int(MIN_PHRASE_SEC * STT_SAMPLE_RATE):
@@ -638,36 +533,56 @@ class VoiceLoop:
         if float(np.sqrt(np.mean(audio ** 2))) < MIN_THRESHOLD * 0.8:
             return ""
 
+        started = time.monotonic()
         client = get_ai_client()
-        result = client.with_options(timeout=15.0).audio.transcriptions.create(
-            model=STT_MODEL,
-            file=("speech.ogg", _to_wav_bytes(audio, STT_SAMPLE_RATE), "audio/wav"),
-            language="ru",
-            temperature=0.0,
-            response_format="verbose_json",
-        )
+        request: dict[str, object] = {
+            "model": STT_MODEL,
+            "file": ("speech.wav", _to_wav_bytes(audio, STT_SAMPLE_RATE), "audio/wav"),
+            "language": "ru",
+            "temperature": 0.0,
+            "response_format": "verbose_json",
+        }
+        if config.STT_PROMPT:
+            request["prompt"] = config.STT_PROMPT
+        result = client.with_options(timeout=15.0).audio.transcriptions.create(**request)
+        if config.VOICE_TIMING_LOGS:
+            logger.info(
+                "[тайминг] распознавание %.1f с речи заняло %d мс",
+                audio.size / STT_SAMPLE_RATE,
+                (time.monotonic() - started) * 1000,
+            )
         return self._filter_whisper_result(result)
 
-    def _extract_command(self, text: str) -> str | None:
-        match = WAKE_RE.search(text)
-        if match:
-            command = (text[: match.start()] + " " + text[match.end():]).strip(" ,.!?—-")
-            return command
-        if time.monotonic() < self._active_until:
-            return text.strip(" ,.!?—-")
-        return None
-
-    def _choose_startup_greeting(self) -> str:
-        bucket = _current_time_bucket()
-        options = list(STARTUP_TTS_GREETINGS.get(bucket, STARTUP_TTS_GREETINGS["day"]))
-        pool = [opt for opt in options if opt not in self._recent_greetings] or options
-        choice = random.SystemRandom().choice(pool)
-        self._recent_greetings = (self._recent_greetings + [choice])[-2:]
-        return choice
+    def _transcribe_safely(self, audio: np.ndarray, where: str) -> str | None:
+        """Распознаёт речь; при ошибке ждёт с нарастающей паузой и возвращает None."""
+        try:
+            text = self._transcribe(audio)
+        except RateLimitError as exc:
+            logger.warning("%s: Groq просит подождать (лимит запросов): %s", where, _format_stt_error(exc))
+            self._stop.wait(STT_RATE_LIMIT_WAIT_SEC)
+            return None
+        except BadRequestError as exc:
+            logger.warning("%s: ошибка STT (BadRequestError): %s", where, _format_stt_error(exc))
+            return None
+        except (APIConnectionError, APITimeoutError) as exc:
+            logger.warning(
+                "%s: нет связи с Groq (%s), повтор через %.0f с.", where, type(exc).__name__, self._stt_backoff_sec
+            )
+            self._stop.wait(self._stt_backoff_sec)
+            self._stt_backoff_sec = min(self._stt_backoff_sec * 2, STT_ERROR_BACKOFF_MAX_SEC)
+            return None
+        except Exception as exc:
+            logger.warning("%s: ошибка STT (%s): %s", where, type(exc).__name__, _format_stt_error(exc))
+            self._stop.wait(self._stt_backoff_sec)
+            self._stt_backoff_sec = min(self._stt_backoff_sec * 2, STT_ERROR_BACKOFF_MAX_SEC)
+            return None
+        self._stt_backoff_sec = STT_ERROR_BACKOFF_START_SEC
+        return text
 
     def play_startup_greeting(self, wait: bool = True) -> str:
         self.ensure_tts_initialized()
-        text = self._choose_startup_greeting()
+        text = choose_startup_greeting(self._recent_greetings)
+        self._recent_greetings = (self._recent_greetings + [text])[-2:]
         logger.info("Джарвис > %s", text)
         self.speak(text)
         if wait:
@@ -687,62 +602,61 @@ class VoiceLoop:
             logger.exception("Внутренний сбой при обработке голосовой команды '%s'", command)
             return "❌ Сэр, произошел внутренний сбой при обработке команды. Подробности в консоли."
 
-    @staticmethod
-    def _strip_leading_greeting(raw_cmd: str) -> tuple[bool, str]:
-        cleaned = (raw_cmd or "").strip(" .,!?—-")
-        if not cleaned:
-            return True, ""
-        if PRESENCE_ONLY_RE.match(cleaned):
-            return True, ""
-        match = LEADING_GREET_RE.match(cleaned)
-        if not match:
-            return False, cleaned
-        remainder = cleaned[match.end():].strip(" .,!?—-")
-        return True, remainder
-
     def _speak_random_reply(self, replies: tuple[str, ...]) -> str:
         reply = random.choice(replies)
         logger.info("Джарвис > %s", reply)
         self.speak(reply)
         return reply
 
-    def process_command_text(self, command: str) -> str:
+    def _signal_exit(self) -> str:
+        self.wait_until_spoken(timeout=6.0)
+        exit_event = getattr(self.assistant, "_exit_event", None)
+        if exit_event is not None:
+            exit_event.set()
+        return "exit"
+
+    def process_command_text(self, command: str, addressed_by_name: bool = True) -> str:
+        """Выполняет голосовую команду (уже без слова «Джарвис»).
+
+        addressed_by_name=False — фраза пришла в окне после ответа, без обращения по имени.
+        """
         self.ensure_tts_initialized()
         self.interrupt()
 
-        corrected_cmd = apply_stt_corrections(command or "")
-        raw_cmd = WAKE_RE.sub("", corrected_cmd).strip(" ,.!?—-")
-        cmd_norm = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", raw_cmd.lower())).strip()
+        raw_cmd = (command or "").strip(" ,.!?—-")
+        cmd_norm = normalize_phrase(raw_cmd)
 
-        if cmd_norm in EXIT_COMMANDS or cmd_norm in EXIT_VOICE_COMMANDS:
+        is_exit = cmd_norm in EXIT_COMMANDS or cmd_norm in EXIT_VOICE_COMMANDS
+        if addressed_by_name and cmd_norm in SOFT_EXIT_VOICE_COMMANDS:
+            is_exit = True
+        if is_exit:
             if hasattr(self.assistant, "shutdown"):
                 reply = self.assistant.shutdown()
             else:
                 self.assistant.should_exit = True
                 reply = "До связи."
             self.speak(reply)
-            self.wait_until_spoken(timeout=6.0)
-            exit_event = getattr(self.assistant, "_exit_event", None)
-            if exit_event is not None:
-                exit_event.set()
-            return "exit"
+            return self._signal_exit()
 
-        _, effective_command = self._strip_leading_greeting(raw_cmd)
-        eff_norm = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", effective_command.lower())).strip()
-
+        effective_command = strip_leading_greeting(raw_cmd)
         if not effective_command:
             return self._speak_random_reply(WAKE_REPLIES)
 
-        if HOW_ARE_YOU_RE.match(eff_norm):
-            return self._speak_random_reply(HOW_ARE_YOU_REPLIES)
+        quick = quick_replies_for(normalize_phrase(effective_command))
+        if quick is not None:
+            return self._speak_random_reply(quick)
 
-        if eff_norm in THANKS_ONLY_COMMANDS:
-            return self._speak_random_reply(THANKS_REPLIES)
+        started = time.monotonic()
+        first_sentence_logged = False
 
-        if eff_norm in JOKE_COMMANDS:
-            return self._speak_random_reply(JARVIS_JOKES)
+        def on_sentence(sentence: str) -> None:
+            nonlocal first_sentence_logged
+            if config.VOICE_TIMING_LOGS and not first_sentence_logged:
+                first_sentence_logged = True
+                logger.info("[тайминг] первое предложение ответа от ИИ через %d мс", (time.monotonic() - started) * 1000)
+            self.speak_sentence(sentence)
 
-        stream_buf = self.create_stream_buffer()
+        stream_buf = SentenceStreamBuffer(on_sentence)
         reply = self._execute_assistant_command(effective_command, on_token=stream_buf.push)
         stream_buf.flush()
 
@@ -751,17 +665,11 @@ class VoiceLoop:
             self.speak(TTS_TECH_ERROR_PHRASE)
             return reply
 
-        if getattr(self.assistant, "should_exit", False):
-            if reply and not stream_buf.emitted_any:
-                self.speak(reply)
-            self.wait_until_spoken(timeout=6.0)
-            exit_event = getattr(self.assistant, "_exit_event", None)
-            if exit_event is not None:
-                exit_event.set()
-            return "exit"
-
         if reply and not stream_buf.emitted_any:
             self.speak(reply)
+
+        if getattr(self.assistant, "should_exit", False):
+            return self._signal_exit()
 
         return reply
 
@@ -785,7 +693,7 @@ class VoiceLoop:
 
         deadline = time.monotonic() + timeout_sec
         while not self._stop.is_set() and time.monotonic() < deadline:
-            audio = self._record_phrase(self._vad_state, deadline=deadline)
+            audio = self._record_phrase(deadline=deadline)
             if audio is None:
                 break
             if audio.size == 0:
@@ -793,20 +701,12 @@ class VoiceLoop:
                     break
                 continue
 
-            try:
-                text = self._transcribe(audio)
-            except BadRequestError as exc:
-                logger.warning("HITL: ошибка STT (BadRequestError): %s", _format_stt_error(exc))
-                continue
-            except Exception as exc:
-                logger.warning("HITL: ошибка STT (%s): %s", type(exc).__name__, _format_stt_error(exc))
-                continue
-
+            text = self._transcribe_safely(audio, "HITL")
             if not text:
                 continue
 
             logger.info("[HITL] Услышан ответ: %s", text)
-            norm_str = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", text.lower())).strip()
+            norm_str = normalize_phrase(text)
             words = set(norm_str.split())
 
             if any(w in words or w == norm_str for w in config.HITL_DENY_WORDS):
@@ -823,50 +723,34 @@ class VoiceLoop:
     def _run(self) -> None:
         try:
             self._init_tts()
-            self._vad_state["noise"] = self._calibrate()
+            self._noise_floor = self._calibrate()
             self.play_startup_greeting(wait=True)
             logger.info("Голосовой интерфейс онлайн. Можете говорить прямо сейчас, сэр.")
 
             while not self._stop.is_set() and not getattr(self.assistant, "should_exit", False):
                 try:
-                    audio = self._record_phrase(self._vad_state)
+                    audio = self._record_phrase()
                     if audio is None:
                         break
                     if audio.size == 0 or self._is_output_locked():
                         continue
 
-                    try:
-                        text = self._transcribe(audio)
-                    except BadRequestError as exc:
-                        logger.warning(
-                            "Ошибка распознавания речи (BadRequestError): %s",
-                            _format_stt_error(exc),
-                        )
-                        time.sleep(1.0)
-                        continue
-                    except Exception as exc:
-                        logger.warning(
-                            "Ошибка распознавания речи (%s): %s",
-                            type(exc).__name__,
-                            _format_stt_error(exc),
-                        )
-                        time.sleep(1.0)
-                        continue
+                    text = self._transcribe_safely(audio, "Распознавание речи")
                     if not text:
                         continue
 
-                    command = self._extract_command(text)
-                    if command is None:
+                    addressed, command = extract_wake_command(text)
+                    if not addressed and time.monotonic() >= self._active_until:
                         logger.info("(фоновая речь — скажите «Джарвис», чтобы активировать) %s", text)
                         continue
 
                     logger.info("Вы > %s", text)
-                    status = self.process_command_text(command)
+                    status = self.process_command_text(command, addressed_by_name=addressed)
                     if status == "exit":
                         break
                 except Exception:
                     logger.exception("Сбой голосового цикла")
-                    time.sleep(0.5)
+                    self._stop.wait(0.5)
         except Exception:
             logger.exception("Критическая ошибка голосового потока VoiceLoop")
             has_tty = False
@@ -878,6 +762,3 @@ class VoiceLoop:
                 exit_event = getattr(self.assistant, "_exit_event", None)
                 if exit_event is not None:
                     exit_event.set()
-
-
-VoiceAssistant = VoiceLoop

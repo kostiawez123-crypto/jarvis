@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import difflib
 import glob
 import json
 import os
@@ -32,6 +33,7 @@ except ImportError:
 
 import config
 from logger import get_logger
+from security import validate_app_launch_target
 
 logger = get_logger(__name__)
 
@@ -461,67 +463,135 @@ def _launch_target(target_path: str, display_name: str, extra_args: tuple[str, .
     return f"Успешно: приложение '{display_name}' запущено."
 
 
-def _find_shortcut_in_start_menu(norm_app: str) -> str | None:
-    compact = norm_app.replace(" ", "")
-    roots = (
-        Path(_ROAMING_APPDATA) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-    )
-    best_score = 99
-    best_path: Path | None = None
+_SHORTCUT_BLACKLIST: tuple[str, ...] = (
+    "удалить",
+    "деинсталлировать",
+    "uninstall",
+    "setup",
+    "delete",
+)
+_APP_INDEX_LOCK = threading.RLock()
+_APP_INDEX: dict[str, str] | None = None
 
-    for root in roots:
-        if not root.is_dir():
+
+def build_app_index() -> dict[str, str]:
+    """Сканирует папки меню «Пуск» Windows и строит индекс ярлыков {имя: путь}."""
+    folders: list[Path] = [
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs",
+    ]
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        folders.append(
+            Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        )
+
+    index: dict[str, str] = {}
+    for folder in folders:
+        if not folder.is_dir():
             continue
         try:
-            for lnk in root.rglob("*.lnk"):
-                stem = lnk.stem.lower()
-                if "uninstall" in stem or "удалить" in stem or "деинсталл" in stem:
+            for file in folder.rglob("*.lnk"):
+                name = file.stem.strip().lower()
+                if not name or any(bad in name for bad in _SHORTCUT_BLACKLIST):
                     continue
-                stem_compact = stem.replace(" ", "")
-                if stem == norm_app or stem_compact == compact:
-                    return str(lnk)
-                if stem.startswith(norm_app) or stem_compact.startswith(compact):
-                    score = 1
-                elif norm_app in stem or compact in stem_compact:
-                    score = 2
-                else:
-                    continue
-                if score < best_score:
-                    best_score = score
-                    best_path = lnk
+                index[name] = str(file)
         except OSError:
             continue
 
-    return str(best_path) if best_path is not None else None
+    return index
+
+
+def _get_app_index(*, force_refresh: bool = False) -> dict[str, str]:
+    global _APP_INDEX
+    with _APP_INDEX_LOCK:
+        if _APP_INDEX is None or force_refresh:
+            _APP_INDEX = build_app_index()
+        return _APP_INDEX
+
+
+def _search_app_index(query: str, index: dict[str, str]) -> tuple[str, str] | None:
+    """Трёхступенчатый поиск: точное совпадение -> подстрока -> difflib fuzzy."""
+    exact = index.get(query)
+    if exact:
+        return query, exact
+
+    for key, path in index.items():
+        if query in key:
+            return key, path
+
+    matches = difflib.get_close_matches(query, index.keys(), n=1, cutoff=0.6)
+    if matches:
+        matched_key = matches[0]
+        return matched_key, index[matched_key]
+
+    return None
+
+
+def open_app(app_name: str) -> str:
+    """Динамически ищет и запускает приложение по индексу меню «Пуск» с проверкой безопасности."""
+    global _APP_INDEX
+    display_name = (app_name or "").strip()
+    query = display_name.lower()
+    if not query:
+        return "Ошибка: не указано имя приложения (app_name)."
+
+    allowed, reason = validate_app_launch_target(query)
+    if not allowed:
+        return f"Отказано: {reason}."
+
+    queries_to_try: list[str] = [query]
+    if query in _APP_SPECS:
+        canon, _ = _APP_SPECS[query]
+        if canon not in queries_to_try:
+            queries_to_try.append(canon)
+
+    index = _get_app_index()
+    found: tuple[str, str] | None = None
+    for q in queries_to_try:
+        found = _search_app_index(q, index)
+        if found is not None:
+            break
+
+    # Fallback: пересобираем индекс один раз, если программа установлена после старта ассистента
+    if found is None:
+        index = _get_app_index(force_refresh=True)
+        for q in queries_to_try:
+            found = _search_app_index(q, index)
+            if found is not None:
+                break
+
+    if found is not None:
+        matched_name, found_path = found
+        allowed, reason = validate_app_launch_target(query, found_path)
+        if not allowed:
+            return f"Отказано: {reason}."
+        try:
+            os.startfile(found_path)
+            return f"Успешно: приложение '{matched_name}' запущено."
+        except OSError as exc:
+            return f"Ошибка при запуске приложения '{matched_name}': {exc}"
+
+    # Резерв для системных утилит и URI без .lnk в меню «Пуск» (например, settings, notepad, calc)
+    if query in _APP_SPECS:
+        canon, _ = _APP_SPECS[query]
+        target = _CANONICAL_APP_RESOLVERS[canon]()
+        APPS_OPEN_MAP[query] = target
+        if target in URI_TARGETS:
+            return _launch_target(target, display_name)
+        if target and os.path.isfile(target):
+            if canon == "discord" and Path(target).name.lower() == "update.exe":
+                return _launch_target(target, display_name, extra_args=("--processStart", "Discord.exe"))
+            return _launch_target(target, display_name)
+
+    return f"Программа '{display_name}' не найдена."
 
 
 def _open_app(norm_app: str, display_name: str) -> str:
-    if norm_app not in APPS_OPEN_MAP:
-        supported_list = ", ".join(SUPPORTED_APPS)
-        return (
-            f"Отказано: приложение '{display_name}' отсутствует в списке поддерживаемых программ. "
-            f"Доступные приложения: {supported_list}."
-        )
-
-    canon, _ = _APP_SPECS[norm_app]
-    target = _CANONICAL_APP_RESOLVERS[canon]()
-    APPS_OPEN_MAP[norm_app] = target
-
-    if target in URI_TARGETS:
-        return _launch_target(target, display_name)
-
-    if target and os.path.isfile(target):
-        # Для Discord Update.exe требуются аргументы --processStart Discord.exe
-        if canon == "discord" and Path(target).name.lower() == "update.exe":
-            return _launch_target(target, display_name, extra_args=("--processStart", "Discord.exe"))
-        return _launch_target(target, display_name)
-
-    shortcut = _find_shortcut_in_start_menu(canon) or _find_shortcut_in_start_menu(norm_app)
-    if shortcut and os.path.isfile(shortcut):
-        return _launch_target(shortcut, display_name)
-
-    return f"Ошибка: приложение '{display_name}' поддерживается, но не установлено на этом компьютере."
+    return open_app(display_name or norm_app)
 
 
 def _close_app(norm_app: str, display_name: str) -> str:

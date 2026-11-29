@@ -59,6 +59,20 @@ _CRITICAL_OPEN_BLOCKED_PROCESSES: frozenset[str] = (
 )
 
 
+_DISALLOWED_APP_EXTENSIONS: frozenset[str] = frozenset({
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".msi",
+    ".reg",
+})
+
+
 def _is_blocked_system_process(app_name: str, *, blocked: frozenset[str] | None = None) -> bool:
     pool = config.BLOCKED_SYSTEM_PROCESSES if blocked is None else blocked
     norm = (app_name or "").strip().lower()
@@ -67,6 +81,28 @@ def _is_blocked_system_process(app_name: str, *, blocked: frozenset[str] | None 
     leaf = Path(norm).name if ("\\" in norm or "/" in norm) else norm
     stem = leaf[:-4] if leaf.endswith(".exe") else leaf
     return leaf in pool or f"{stem}.exe" in pool or stem in pool
+
+
+def validate_app_launch_target(app_name: str, target_path: str | None = None) -> tuple[bool, str]:
+    """Проверяет имя запроса и целевой путь/ярлык перед запуском приложения."""
+    norm = (app_name or "").strip()
+    if not norm:
+        return False, "не указано имя приложения"
+
+    if _is_blocked_system_process(norm, blocked=_CRITICAL_OPEN_BLOCKED_PROCESSES):
+        return False, f"запуск системного процесса '{norm}' запрещён"
+
+    if target_path is not None:
+        target_str = str(target_path).strip()
+        if not target_str:
+            return False, "пустой путь к приложению"
+        suffix = Path(target_str).suffix.lower()
+        if suffix in _DISALLOWED_APP_EXTENSIONS:
+            return False, f"запуск файла с расширением '{suffix}' запрещён"
+        if _is_blocked_system_process(target_str, blocked=_CRITICAL_OPEN_BLOCKED_PROCESSES):
+            return False, f"запуск системного процесса '{Path(target_str).name}' запрещён"
+
+    return True, ""
 
 _MEMORY_SAFE_ACTIONS: frozenset[str] = frozenset({
     "list",
@@ -197,8 +233,11 @@ def classify_tool_call(func_name: str, accepted_args: dict[str, Any]) -> tuple[S
     if func_name == "manage_application":
         app_name = str(accepted_args.get("app_name", "")).strip() or "программы"
         if action in _APP_SAFE_ACTIONS:
-            if _is_blocked_system_process(app_name, blocked=_CRITICAL_OPEN_BLOCKED_PROCESSES):
-                return SecurityLevel.FORBIDDEN, f"запуск системного процесса '{app_name}' запрещён"
+            if "\\" in app_name or "/" in app_name or Path(app_name).suffix.lower() in _DISALLOWED_APP_EXTENSIONS:
+                return SecurityLevel.FORBIDDEN, f"прямой запуск по пути или сценарию '{app_name}' запрещён"
+            allowed, reason = validate_app_launch_target(app_name)
+            if not allowed:
+                return SecurityLevel.FORBIDDEN, reason
             return SecurityLevel.SAFE, f"запуск приложения {app_name}"
         if action in _APP_CRITICAL_ACTIONS:
             if _is_blocked_system_process(app_name):

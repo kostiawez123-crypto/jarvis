@@ -19,7 +19,6 @@ import config
 from logger import get_logger, redact_secrets, setup_logging
 from security import execute_through_security_gate
 from tools import (
-    SUPPORTED_APPS,
     TOOLS_MAP,
     load_memory_safe,
 )
@@ -86,9 +85,8 @@ BASE_SYSTEM_INSTRUCTION: str = (
     "6. Отвечай лаконично: 1–3 предложения без списков, звездочек и markdown-разметки, если пользователь "
     "не попросил подробного объяснения.\n"
     "7. Для любых действий на компьютере всегда вызывай соответствующий инструмент и сообщай только "
-    "реальный результат его работы. Для запуска и закрытия поддерживаемых программ вызывай manage_application; "
-    "если пользователь просит открыть программу, которой нет в перечне поддерживаемых в схеме manage_application, "
-    "не пытайся вызывать инструмент с выдуманным именем, а вежливо сообщи об этом.\n"
+    "реальный результат его работы. Для запуска и закрытия любых программ на компьютере вызывай manage_application, "
+    "передавая в app_name очищенное название программы или игры на русском или английском (без слов вроде «открой» или «запусти»).\n"
     "8. Никогда не выдумывай температуру, погоду, курсы валют и любые данные из интернета, "
     "если их не вернул инструмент.\n"
     "9. На любой вопрос о погоде всегда вызывай инструмент get_weather (если город не указан или распознан с "
@@ -102,9 +100,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "function": {
             "name": "manage_application",
             "description": (
-                "Открывает или закрывает поддерживаемые приложения в ОС Windows "
-                "(brave, chrome, telegram, discord, steam, vs code, roblox, notepad, calculator, "
-                "explorer, paint, taskmgr, control, settings, claude, gemini, liner)."
+                "Открывает или закрывает установленные программы и игры в ОС Windows."
             ),
             "parameters": {
                 "type": "object",
@@ -116,15 +112,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     },
                     "app_name": {
                         "type": "string",
-                        "enum": list(SUPPORTED_APPS),
                         "description": (
-                            "Каноническое имя поддерживаемой программы: "
-                            "'brave' (Брейв/браузер), 'chrome' (Хром), 'telegram' (Телеграм), "
-                            "'discord' (Дискорд), 'steam' (Стим), 'vs code' (VS Code), "
-                            "'roblox' (Роблокс), 'notepad' (Блокнот), 'calculator' (Калькулятор), "
-                            "'explorer' (Проводник), 'paint' (Paint), 'taskmgr' (Диспетчер задач), "
-                            "'control' (Панель управления), 'settings' (Параметры Windows), "
-                            "'claude' (Claude), 'gemini' (Gemini), 'liner' (Liner)."
+                            "Очищенное название программы или игры на русском или английском языке "
+                            "без слов-паразитов вроде «открой» или «запусти»."
                         ),
                     },
                 },

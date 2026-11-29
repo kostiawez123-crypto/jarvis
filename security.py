@@ -100,6 +100,11 @@ def _is_blocked_system_process(app_name: str, *, blocked: frozenset[str] | None 
     return leaf in pool or f"{stem}.exe" in pool or stem in pool
 
 
+def is_blocked_system_process(app_name: str) -> bool:
+    """Проверяет, входит ли процесс в полный чёрный список BLOCKED_SYSTEM_PROCESSES."""
+    return _is_blocked_system_process(app_name)
+
+
 def validate_app_launch_target(app_name: str, target_path: str | None = None) -> tuple[bool, str]:
     """Проверяет имя запроса и целевой путь/ярлык перед запуском приложения."""
     norm = (app_name or "").strip()

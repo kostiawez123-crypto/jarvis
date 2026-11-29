@@ -33,7 +33,7 @@ except ImportError:
 
 import config
 from logger import get_logger
-from security import validate_app_launch_target
+from security import is_blocked_system_process, validate_app_launch_target
 
 logger = get_logger(__name__)
 
@@ -595,38 +595,59 @@ def _open_app(norm_app: str, display_name: str) -> str:
 
 
 def _close_app(norm_app: str, display_name: str) -> str:
-    if norm_app not in PROCESS_CLOSE_MAP:
-        supported_list = ", ".join(SUPPORTED_APPS)
-        return (
-            f"Отказано: приложение '{display_name}' отсутствует в списке поддерживаемых программ. "
-            f"Доступные приложения: {supported_list}."
-        )
+    if is_blocked_system_process(norm_app):
+        return f"Отказано: системный процесс '{display_name}' защищён от закрытия."
 
-    mapped = PROCESS_CLOSE_MAP[norm_app]
-    if mapped.lower() in PROTECTED_PROCESSES:
-        return f"Отказано: системный процесс '{mapped}' защищён от закрытия."
-
-    exact_targets: set[str] = {mapped.lower()}
-    if norm_app in ("calculator", "calc", "калькулятор"):
-        exact_targets.add("calc.exe")
-    if norm_app in ("claude", "клод"):
-        exact_targets.add("claude-desktop.exe")
+    query = norm_app[:-4] if norm_app.endswith(".exe") else norm_app
+    queries_to_try: list[str] = [query]
+    if norm_app in PROCESS_CLOSE_MAP:
+        mapped = PROCESS_CLOSE_MAP[norm_app].lower()
+        mapped_stem = mapped[:-4] if mapped.endswith(".exe") else mapped
+        if mapped_stem not in queries_to_try:
+            queries_to_try.append(mapped_stem)
 
     current_pid = os.getpid()
-    targets_to_close: list[psutil.Process] = []
+    stem_to_procs: dict[str, list[tuple[str, psutil.Process]]] = {}
 
-    for proc in psutil.process_iter(["name"]):
+    for proc in psutil.process_iter(["pid", "name"]):
         try:
-            proc_name = (proc.info.get("name") or "").lower()
-            if not proc_name or proc.pid == current_pid or proc_name in PROTECTED_PROCESSES:
+            pid = proc.info.get("pid")
+            raw_name = (proc.info.get("name") or "").strip()
+            if not raw_name or pid == current_pid:
                 continue
-            if proc_name in exact_targets:
-                targets_to_close.append(proc)
+            proc_name = raw_name.lower()
+            stem = proc_name[:-4] if proc_name.endswith(".exe") else proc_name
+            if not stem:
+                continue
+            stem_to_procs.setdefault(stem, []).append((raw_name, proc))
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
 
-    if not targets_to_close:
+    matched_stem: str | None = None
+    available_stems = list(stem_to_procs.keys())
+    for q in queries_to_try:
+        if q in stem_to_procs:
+            matched_stem = q
+            break
+        sub = next((s for s in available_stems if q in s), None)
+        if sub is not None:
+            matched_stem = sub
+            break
+        fuzzy = difflib.get_close_matches(q, available_stems, n=1, cutoff=0.6)
+        if fuzzy:
+            matched_stem = fuzzy[0]
+            break
+
+    if matched_stem is None:
         return f"Информация: приложение '{display_name}' сейчас не запущено."
+
+    matched_entries = stem_to_procs[matched_stem]
+    for raw_name, _ in matched_entries:
+        if is_blocked_system_process(raw_name):
+            return f"Отказано: системный процесс '{raw_name}' защищён от закрытия."
+
+    targets_to_close = [proc for _, proc in matched_entries]
+    proc_display = matched_entries[0][0]
 
     for proc in targets_to_close:
         try:
@@ -642,7 +663,7 @@ def _close_app(norm_app: str, display_name: str) -> str:
         except psutil.Error:
             pass
 
-    return f"Успешно: закрыто процессов '{display_name}': {len(targets_to_close)}."
+    return f"Успешно: закрыто процессов '{proc_display}' ({len(targets_to_close)} шт.)."
 
 
 def manage_application(action: str, app_name: str) -> str:

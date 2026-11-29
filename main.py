@@ -22,6 +22,7 @@ from typing import Callable
 
 import config
 from logger import get_logger, install_global_exception_hooks, redact_secrets, setup_logging
+from security import prompt_cli_confirmation, register_cli_hitl_handler
 
 setup_logging()
 install_global_exception_hooks()
@@ -333,8 +334,10 @@ class JarvisAssistant:
             )
 
         if has_stdin:
+            register_cli_hitl_handler(prompt_cli_confirmation)
             threading.Thread(target=self._text_loop, name="jarvis-text", daemon=True).start()
         else:
+            register_cli_hitl_handler(None)
             logger.info("Интерактивный ввод (TTY) отсутствует — работаю в безконсольном фоновом режиме.")
 
         try:
@@ -343,6 +346,7 @@ class JarvisAssistant:
         except KeyboardInterrupt:
             logger.info("Джарвис остановлен пользователем.")
         finally:
+            register_cli_hitl_handler(None)
             if voice_loop is not None:
                 voice_loop.stop()
             cancel_all_timers()

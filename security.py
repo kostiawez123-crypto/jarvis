@@ -20,9 +20,23 @@ class SecurityLevel(IntEnum):
 
 
 HITLHandler = Callable[[str, float], bool]
+CLI_HITLHandler = Callable[[str], bool]
 
 _HITL_LOCK = threading.RLock()
 _hitl_handler: HITLHandler | None = None
+_cli_hitl_handler: CLI_HITLHandler | None = None
+
+_CLI_CONFIRM_WORDS: frozenset[str] = frozenset({
+    "да",
+    "д",
+    "yes",
+    "y",
+    "подтверждаю",
+    "выполняй",
+    "разрешаю",
+    "подтверди",
+    "confirm",
+})
 
 SAFE_TOOLS: frozenset[str] = frozenset({
     "get_system_status",
@@ -188,6 +202,28 @@ def get_hitl_handler() -> HITLHandler | None:
         return _hitl_handler
 
 
+def register_cli_hitl_handler(handler: CLI_HITLHandler | None) -> None:
+    """Регистрирует или сбрасывает консольный (CLI) обработчик подтверждений Уровня 2."""
+    global _cli_hitl_handler
+    with _HITL_LOCK:
+        _cli_hitl_handler = handler
+
+
+def get_cli_hitl_handler() -> CLI_HITLHandler | None:
+    """Возвращает текущий консольный (CLI) обработчик подтверждений (или None)."""
+    with _HITL_LOCK:
+        return _cli_hitl_handler
+
+
+def prompt_cli_confirmation(action_desc: str) -> bool:
+    """Синхронно запрашивает подтверждение действия Уровня 2 в консоли."""
+    try:
+        answer = input(f"⚠️ Подтвердите действие: {action_desc} [да/нет]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt, OSError):
+        return False
+    return answer in _CLI_CONFIRM_WORDS
+
+
 def _is_path_allowed(raw_path: Any) -> bool:
     if raw_path is None:
         return True
@@ -272,8 +308,9 @@ def execute_through_security_gate(
     dropped_args: list[str] | None = None,
     *,
     max_result_chars: int = 2_000,
+    confirm_fn: CLI_HITLHandler | None = None,
 ) -> tuple[str, bool]:
-    """Единый диспетчер безопасности: Whitelist + проверка путей + голосовой HITL (Уровень 2)."""
+    """Единый диспетчер безопасности: Whitelist + проверка путей + универсальный HITL (голос / CLI)."""
     level, action_desc = classify_tool_call(func_name, accepted_args)
 
     if level == SecurityLevel.FORBIDDEN or func is None:
@@ -291,37 +328,54 @@ def execute_through_security_gate(
             )
 
     if level == SecurityLevel.CRITICAL:
-        handler = get_hitl_handler()
-        if handler is None:
+        voice_handler = get_hitl_handler()
+        cli_handler = confirm_fn if confirm_fn is not None else get_cli_hitl_handler()
+
+        if voice_handler is not None:
             logger.warning(
-                "[Security Gate | Уровень 2] Отказано (нет голосового HITL-канала): %s(%s)",
+                "[Security Gate | Уровень 2 | HITL] Запрос голосового подтверждения (%s сек.): %s",
+                int(config.HITL_TIMEOUT_SEC),
+                action_desc,
+            )
+            try:
+                approved = bool(voice_handler(action_desc, config.HITL_TIMEOUT_SEC))
+            except Exception:
+                logger.exception("[Security Gate | HITL] Сбой голосового обработчика подтверждения")
+                approved = False
+
+            if not approved:
+                logger.info("[Security Gate | Уровень 2 | HITL] Отмена операции: %s", action_desc)
+                return (
+                    f"Пользователь отклонил действие или истёк таймаут ({int(config.HITL_TIMEOUT_SEC)} сек.): "
+                    f"{action_desc}.",
+                    False,
+                )
+        elif cli_handler is not None:
+            logger.warning(
+                "[Security Gate | Уровень 2 | CLI HITL] Запрос консольного подтверждения: %s",
+                action_desc,
+            )
+            try:
+                approved = bool(cli_handler(action_desc))
+            except Exception:
+                logger.exception("[Security Gate | CLI HITL] Сбой консольного обработчика подтверждения")
+                approved = False
+
+            if not approved:
+                logger.info("[Security Gate | Уровень 2 | CLI HITL] Пользователь отклонил действие: %s", action_desc)
+                return f"Пользователь отклонил действие: {action_desc}.", False
+        else:
+            logger.warning(
+                "[Security Gate | Уровень 2] Отказано (нет доступного HITL-канала): %s(%s)",
                 func_name,
                 accepted_args,
             )
             return (
-                f"Отказано шлюзом безопасности: действие «{action_desc}» требует голосового "
-                "подтверждения, но голосовой интерфейс недоступен.",
+                f"Отказано шлюзом безопасности: действие «{action_desc}» требует подтверждения, "
+                "но голосовой и консольный каналы подтверждения недоступны.",
                 False,
             )
 
-        logger.warning(
-            "[Security Gate | Уровень 2 | HITL] Запрос голосового подтверждения (%s сек.): %s",
-            int(config.HITL_TIMEOUT_SEC),
-            action_desc,
-        )
-        try:
-            approved = bool(handler(action_desc, config.HITL_TIMEOUT_SEC))
-        except Exception:
-            logger.exception("[Security Gate | HITL] Сбой обработчика подтверждения")
-            approved = False
-
-        if not approved:
-            logger.info("[Security Gate | Уровень 2 | HITL] Отмена операции: %s", action_desc)
-            return (
-                f"Операция отменена пользователем или по таймауту ({int(config.HITL_TIMEOUT_SEC)} сек.): "
-                f"{action_desc}.",
-                False,
-            )
         logger.info("[Security Gate | Уровень 2 | HITL] Подтверждено: %s", action_desc)
     else:
         logger.info("[Security Gate | Уровень 1] Разрешено: %s(%s)", func_name, accepted_args)

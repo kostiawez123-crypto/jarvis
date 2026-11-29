@@ -24,6 +24,8 @@ except ImportError:
 
 import config
 from logger import get_logger
+from tts_cache import PhraseCache
+from voice_cues import make_cue
 
 logger = get_logger(__name__)
 
@@ -48,9 +50,16 @@ SILENCE_KEEP_SEC: float = 0.04
 TIMING_LOGS: bool = config.VOICE_TIMING_LOGS
 
 _EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]")
+_ARROWS_RE = re.compile("[\u2190-\u21FF]")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 _URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
+_CODE_BLOCK_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
+_LIST_NUMBER_RE = re.compile(r"^\s*\d{1,3}[.)]\s+", re.MULTILINE)
+_LINE_START_NUMBER_RE = re.compile(r"(?:^|\n)[ \t]*\d{1,3}$")
+
+# \u041A\u043E\u0434 \u0438\u0437 \u043E\u0442\u0432\u0435\u0442\u0430 \u0432\u0441\u043B\u0443\u0445 \u043D\u0435 \u0447\u0438\u0442\u0430\u0435\u043C: \u0432\u043C\u0435\u0441\u0442\u043E \u043D\u0435\u0433\u043E \u043E\u0434\u043D\u0430 \u0444\u0440\u0430\u0437\u0430 (\u0441\u0430\u043C \u043A\u043E\u0434 \u0418\u0418 \u0432\u0441\u0451 \u0440\u0430\u0432\u043D\u043E \u043F\u0435\u0447\u0430\u0442\u0430\u0435\u0442 \u043D\u0430 \u044D\u043A\u0440\u0430\u043D)
+CODE_ON_SCREEN_PHRASE: str = "\u041A\u043E\u0434 \u0432\u044B\u0432\u0435\u0434\u0435\u043D \u043D\u0430 \u044D\u043A\u0440\u0430\u043D."
 
 _PROTECTED_ABBREVS: set[str] = {
     "т.д",
@@ -125,9 +134,36 @@ _SPEECH_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bGroq\b", re.IGNORECASE), "Грок"),
     (re.compile(r"\bOpen-Meteo\b", re.IGNORECASE), "Оупен Метео"),
     (re.compile(r"\bWi-?Fi\b", re.IGNORECASE), "Вай-Фай"),
+    (re.compile(r"\bWhatsApp\b", re.IGNORECASE), "Ватсап"),
+    (re.compile(r"\bInstagram\b", re.IGNORECASE), "Инстаграм"),
+    (re.compile(r"\bTikTok\b", re.IGNORECASE), "Тикток"),
+    (re.compile(r"\bViber\b", re.IGNORECASE), "Вайбер"),
+    (re.compile(r"\bTwitch\b", re.IGNORECASE), "Твич"),
+    (re.compile(r"\bZoom\b"), "Зум"),
+    (re.compile(r"\bMicrosoft\b", re.IGNORECASE), "Майкрософт"),
+    (re.compile(r"\bExcel\b"), "Эксель"),
+    (re.compile(r"\bWord\b"), "Ворд"),
+    (re.compile(r"\bPowerPoint\b", re.IGNORECASE), "Пауэрпоинт"),
+    (re.compile(r"\bFirefox\b", re.IGNORECASE), "Файрфокс"),
+    (re.compile(r"\bOpera\b"), "Опера"),
+    (re.compile(r"\bEdge\b"), "Эдж"),
+    (re.compile(r"\bWikipedia\b", re.IGNORECASE), "Википедия"),
+    (re.compile(r"\bBluetooth\b", re.IGNORECASE), "блютуз"),
+    (re.compile(r"\bUSB\b"), "ю эс би"),
+    (re.compile(r"\bPDF\b"), "пэ дэ эф"),
+    (re.compile(r"\be-?mail\b", re.IGNORECASE), "имейл"),
+    (re.compile(r"\b(?:OK|Ok|ok|okay|Okay)\b"), "окей"),
     (re.compile(r"\bт\.\s*д\.?(?=\s|$|[,!?;:)])", re.IGNORECASE), "так далее"),
     (re.compile(r"\bт\.\s*п\.?(?=\s|$|[,!?;:)])", re.IGNORECASE), "тому подобное"),
     (re.compile(r"\bт\.\s*е\.?(?=\s|$|[,!?;:)])", re.IGNORECASE), "то есть"),
+    (re.compile(r"\bт\.\s*к\.?(?=\s|$|[,!?;:)])", re.IGNORECASE), "так как"),
+    (re.compile(r"\bт\.\s*н\.?(?=\s|$|[,!?;:)])", re.IGNORECASE), "так называемый"),
+    (re.compile(r"\bи\s+др\.?(?=\s|$|[,!?;:)])", re.IGNORECASE), "и другие"),
+    (re.compile(r"\bи\s+пр\.?(?=\s|$|[,!?;:)])", re.IGNORECASE), "и прочее"),
+    (re.compile(r"\bнапр\.?(?=\s|$|[,!?;:)])", re.IGNORECASE), "например"),
+    (re.compile(r"№\s*"), "номер "),
+    (re.compile(r"\s&\s"), " и "),
+    (re.compile(r"±\s*"), "плюс-минус "),
     (re.compile(r"Процессор\s*\(\s*CPU\s*\)", re.IGNORECASE), "Процессор"),
     (re.compile(r"Оперативная\s+память\s*\(\s*RAM\s*\)", re.IGNORECASE), "Оперативная память"),
     (re.compile(r"\bCPU\b", re.IGNORECASE), "процессор"),
@@ -319,6 +355,15 @@ def normalize_numbers_and_units(text: str) -> str:
         text,
     )
     text = text.replace("м/с", " метров в секунду").replace("км/ч", " километров в час")
+    # Деньги: «$15» и «15 $» -> «пятнадцать долларов»; евро, рубли и молдавские леи
+    text = re.sub(r"\$\s*(\d{1,9}(?:[.,]\d{1,2})?)", r"\1 $", text)
+    text = re.sub(r"€\s*(\d{1,9}(?:[.,]\d{1,2})?)", r"\1 €", text)
+    text = _unit_sub(r"\b(\d{1,9})(?:[.,](\d{1,2}))?\s*(?:\$|USD\b)", "доллар", "доллара", "долларов", text)
+    text = _unit_sub(r"\b(\d{1,9})(?:[.,](\d{1,2}))?\s*(?:€|EUR\b)", "евро", "евро", "евро", text)
+    text = _unit_sub(
+        r"\b(\d{1,9})(?:[.,](\d{1,2}))?\s*(?:₽|RUB\b|руб\.?(?=\s|$|[,!?;:)]))", "рубль", "рубля", "рублей", text
+    )
+    text = _unit_sub(r"\b(\d{1,9})(?:[.,](\d{1,2}))?\s*(?:MDL\b)", "лей", "лея", "лей", text)
     text = _unit_sub(r"\b(\d{1,6})(?:[.,](\d{1,2}))?\s*(?:ГБ|GB)\b", "гигабайт", "гигабайта", "гигабайт", text)
     text = _unit_sub(r"\b(\d{1,6})(?:[.,](\d{1,2}))?\s*(?:МБ|MB)\b", "мегабайт", "мегабайта", "мегабайт", text)
     text = _unit_sub(r"\b(\d{1,6})(?:[.,](\d{1,2}))?\s*(?:ГГц|GHz)\b", "гигагерц", "гигагерца", "гигагерц", text)
@@ -346,13 +391,18 @@ def clean_for_speech(text: str) -> str:
         .replace("\u2010", "-")
         .replace("…", "...")
     )
+    # Блоки кода не читаем вслух (обычно их уже отсёк SentenceStreamBuffer, это страховка)
+    cleaned = _CODE_BLOCK_RE.sub(f" {CODE_ON_SCREEN_PHRASE} ", cleaned)
     # Вырезаем Markdown-ссылки [текст](url), голые ссылки, HTML-теги, эмодзи и символы разметки (*, #, _, `, ~, >, |, [, ])
     cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
     cleaned = _URL_RE.sub(" ", cleaned)
     cleaned = _HTML_TAG_RE.sub(" ", cleaned)
     cleaned = _EMOJI_RE.sub("", cleaned)
+    cleaned = _ARROWS_RE.sub(", ", cleaned)
+    cleaned = re.sub(r"~\s*(?=[+\-−]?\d)", " около ", cleaned)
     cleaned = re.sub(r"[*#_`~>|\[\]]+", " ", cleaned)
     cleaned = re.sub(r"^\s*[-•–]\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = _LIST_NUMBER_RE.sub("", cleaned)  # «1. Откройте…» -> «Откройте…»
     cleaned = re.sub(r"(?<![\w])[–—](?=\d)", "−", cleaned)
     cleaned = re.sub(r"\.{2,}", ".", cleaned)
 
@@ -393,6 +443,8 @@ class SentenceStreamBuffer:
         self._held = ""
         self._emitted_count = 0
         self._suppressed_error_stream = False
+        self._in_code = False
+        self._code_announced = False
 
     @property
     def emitted_any(self) -> bool:
@@ -410,6 +462,8 @@ class SentenceStreamBuffer:
             return True
 
         prefix = buf[:dot_idx]
+        if _LINE_START_NUMBER_RE.search(prefix):
+            return True  # «1. Откройте…» — номер пункта списка, а не конец предложения
         multi_match = re.search(r"([A-Za-zА-ЯЁа-яё]+(?:\.[A-Za-zА-ЯЁа-яё]+)*)$", prefix)
         if multi_match:
             token = multi_match.group(1).lower()
@@ -489,6 +543,35 @@ class SentenceStreamBuffer:
             self._buf = self._buf[cut_idx:].lstrip()
             self._emit_segment(segment)
 
+    def _skip_code_blocks(self) -> None:
+        """Вырезает из потока блоки ```кода```: вместо них один раз звучит CODE_ON_SCREEN_PHRASE."""
+        while True:
+            if self._in_code:
+                end = self._buf.find("```")
+                if end < 0:
+                    # Конец блока ещё не пришёл. Держим только хвостовые ` на случай,
+                    # если закрывающие ``` разрезаны между токенами.
+                    tail = re.search(r"`{1,2}$", self._buf)
+                    self._buf = tail.group(0) if tail else ""
+                    return
+                self._buf = self._buf[end + 3 :]
+                self._in_code = False
+                continue
+
+            start = self._buf.find("```")
+            if start < 0:
+                return
+            before, after = self._buf[:start], self._buf[start + 3 :]
+            self._buf = before
+            self._drain_complete()
+            if self._buf.strip():
+                self._emit_segment(self._buf)
+            self._buf = after
+            self._in_code = True
+            if not self._code_announced:
+                self._code_announced = True
+                self._emit_segment(CODE_ON_SCREEN_PHRASE)
+
     def push(self, token: str) -> None:
         if not token or self._suppressed_error_stream:
             return
@@ -499,6 +582,7 @@ class SentenceStreamBuffer:
             self._suppressed_error_stream = True
             self._buf = ""
             return
+        self._skip_code_blocks()
         self._drain_complete()
 
     def flush(self) -> None:
@@ -506,6 +590,9 @@ class SentenceStreamBuffer:
             self._buf = ""
             self._held = ""
             return
+        self._skip_code_blocks()
+        if self._in_code:
+            self._buf = ""  # блок кода так и не закрылся — его остаток тоже не читаем
         self._drain_complete()
         if self._buf.strip():
             self._emit_segment(self._buf)
@@ -591,6 +678,9 @@ class EdgeTTSVoiceEngine:
     а проигрываются строго по порядку через одно открытое аудиоустройство. Так следующее
     предложение обычно уже готово к моменту, когда заканчивается текущее, и паузы между
     фразами почти не слышны. interrupt() мгновенно обрывает и синтез, и воспроизведение.
+
+    Короткие фразы берутся из PhraseCache (если он передан), а звуковые сигналы
+    (play_cue) идут через ту же очередь, поэтому никогда не накладываются на речь.
     """
 
     def __init__(
@@ -601,6 +691,8 @@ class EdgeTTSVoiceEngine:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         on_playback_start: Callable[[], None] | None = None,
         on_playback_end: Callable[[], None] | None = None,
+        cache: PhraseCache | None = None,
+        volume: float = 1.0,
     ) -> None:
         self.voice = voice
         self.rate = rate
@@ -608,22 +700,27 @@ class EdgeTTSVoiceEngine:
         self.sample_rate = int(sample_rate)
         self._on_playback_start = on_playback_start
         self._on_playback_end = on_playback_end
+        self._cache = cache
+        self._volume = float(volume)
+        self._cues: dict[str, np.ndarray] = {}
 
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, SYNTH_CONCURRENCY),
             thread_name_prefix="jarvis-edgetts-synth",
         )
-        self._play_queue: queue.Queue[tuple[int, Future[np.ndarray]] | None] = queue.Queue()
+        # Элемент очереди: (поколение, будущий PCM, это звуковой сигнал)
+        self._play_queue: queue.Queue[tuple[int, Future[np.ndarray], bool] | None] = queue.Queue()
         self._state_lock = threading.Lock()
         self._idle_cond = threading.Condition(self._state_lock)
         self._generation = 0
         self._unfinished_segments = 0
         self._batch_notified = False
-        self._batch_started_at = 0.0
-        self._batch_first_sound_logged = False
+        self._speech_started_at: float | None = None
+        self._first_sound_logged = False
         self._abort_playback = threading.Event()
         self._closed = threading.Event()
         self._out_stream: sd.OutputStream | None = None
+        self._precache_token = 0
 
         self._play_worker = threading.Thread(
             target=self._play_worker_loop,
@@ -646,6 +743,18 @@ class EdgeTTSVoiceEngine:
         with self._state_lock:
             return self._unfinished_segments > 0
 
+    @property
+    def volume(self) -> float:
+        return self._volume
+
+    def set_rate(self, rate: str) -> None:
+        """Новая скорость действует для фраз, которые ещё не синтезированы."""
+        self.rate = rate
+
+    def set_volume(self, gain: float) -> None:
+        """Громкость применяется при воспроизведении, поэтому меняется сразу и не портит кэш."""
+        self._volume = max(0.05, float(gain))
+
     def wait_until_done(self, timeout: float | None = None) -> bool:
         deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
         with self._idle_cond:
@@ -658,13 +767,7 @@ class EdgeTTSVoiceEngine:
                 self._idle_cond.wait(timeout=rem)
         return True
 
-    def enqueue_segment(self, cleaned_segment: str) -> None:
-        """Ставит в очередь уже очищенный через clean_for_speech сегмент и сразу запускает его синтез."""
-        if self._closed.is_set():
-            return
-        seg = (cleaned_segment or "").strip()
-        if not seg:
-            return
+    def _enqueue(self, make_future: Callable[[int], Future[np.ndarray]], is_cue: bool) -> None:
         notify_start = False
         with self._state_lock:
             if self._closed.is_set():
@@ -673,19 +776,45 @@ class EdgeTTSVoiceEngine:
                 self._abort_playback.clear()
                 if not self._batch_notified:
                     self._batch_notified = True
-                    self._batch_started_at = time.monotonic()
-                    self._batch_first_sound_logged = False
+                    self._speech_started_at = None
+                    self._first_sound_logged = False
                     notify_start = True
+            if not is_cue and self._speech_started_at is None:
+                self._speech_started_at = time.monotonic()
             self._unfinished_segments += 1
             gen = self._generation
-            future = self._executor.submit(self._synthesize_pcm, seg, gen)
-            self._play_queue.put((gen, future))
+            self._play_queue.put((gen, make_future(gen), is_cue))
             self._idle_cond.notify_all()
         if notify_start and self._on_playback_start is not None:
             try:
                 self._on_playback_start()
             except Exception:
                 pass
+
+    def enqueue_segment(self, cleaned_segment: str) -> None:
+        """Ставит в очередь уже очищенный через clean_for_speech сегмент и сразу запускает его синтез."""
+        if self._closed.is_set():
+            return
+        seg = (cleaned_segment or "").strip()
+        if not seg:
+            return
+        self._enqueue(lambda gen: self._executor.submit(self._synthesize_pcm, seg, gen), is_cue=False)
+
+    def play_cue(self, name: str) -> None:
+        """Ставит в очередь короткий звуковой сигнал (см. voice_cues)."""
+        if self._closed.is_set():
+            return
+        pcm = self._cues.get(name)
+        if pcm is None:
+            pcm = make_cue(name, self.sample_rate)
+            self._cues[name] = pcm
+
+        def ready(_gen: int) -> Future[np.ndarray]:
+            future: Future[np.ndarray] = Future()
+            future.set_result(pcm)
+            return future
+
+        self._enqueue(ready, is_cue=True)
 
     def speak(self, text: str) -> None:
         """Разбивает сырой текст на предложения (1x clean_for_speech на сегмент) и ставит в очередь."""
@@ -694,8 +823,51 @@ class EdgeTTSVoiceEngine:
         for sentence in split_sentences(text):
             self.enqueue_segment(sentence)
 
-    def _is_stale(self, gen: int) -> bool:
-        return self._closed.is_set() or gen != self._generation
+    def precache(self, texts: list[str] | tuple[str, ...]) -> None:
+        """В фоне заранее озвучивает готовые фразы, чтобы потом они звучали мгновенно.
+
+        Работает по одной фразе и уступает дорогу настоящим ответам. Повторный вызов
+        (например, после смены скорости) останавливает предыдущую подготовку.
+        """
+        if self._cache is None or self._closed.is_set():
+            return
+        segments: list[str] = []
+        for text in texts:
+            for seg in split_sentences(text):
+                if self._cache.accepts(seg) and seg not in segments:
+                    segments.append(seg)
+        with self._state_lock:
+            self._precache_token += 1
+            token = self._precache_token
+        threading.Thread(
+            target=self._precache_worker,
+            args=(segments, token),
+            name="jarvis-edgetts-precache",
+            daemon=True,
+        ).start()
+
+    def _precache_worker(self, segments: list[str], token: int) -> None:
+        done = 0
+        for seg in segments:
+            if self._closed.is_set() or token != self._precache_token:
+                return
+            if self._cache is None or self._cache.get(self._cache_key(seg)) is not None:
+                continue
+            # Не занимаем соединения с edge-tts, пока Джарвис отвечает
+            while self.has_pending and not self._closed.is_set():
+                self._closed.wait(0.2)
+            try:
+                self._synthesize_pcm(seg, None)
+                done += 1
+            except Exception as exc:
+                logger.info("Подготовка фраз остановлена: нет связи с edge-tts (%s).", type(exc).__name__)
+                return
+            self._closed.wait(0.3)
+        if done:
+            logger.info("Заранее озвучено готовых фраз: %d.", done)
+
+    def _is_stale(self, gen: int | None) -> bool:
+        return self._closed.is_set() or (gen is not None and gen != self._generation)
 
     def _finish_one_segment(self) -> None:
         notify_end = False
@@ -759,33 +931,32 @@ class EdgeTTSVoiceEngine:
         if self._play_worker.is_alive():
             self._play_worker.join(timeout=2.0)
 
-    async def _fetch_mp3_async(self, text: str, expected_gen: int | None = None) -> bytes:
+    async def _fetch_mp3_async(self, text: str, rate: str, expected_gen: int | None = None) -> tuple[bytes, bool]:
+        """Скачивает MP3. Второй элемент — True, если звук получен с нужной скоростью и высотой."""
         attempts = (
-            {"rate": self.rate, "pitch": self.pitch},
-            {"rate": self.rate, "pitch": self.pitch},
+            {"rate": rate, "pitch": self.pitch},
+            {"rate": rate, "pitch": self.pitch},
             {},
         )
         last_exc: Exception | None = None
         for idx, extra_kwargs in enumerate(attempts):
-            if self._closed.is_set():
-                return b""
-            if expected_gen is not None and expected_gen != self._generation:
-                return b""
+            if self._is_stale(expected_gen):
+                return b"", False
 
             try:
                 comm = _IPv4Communicate(text, voice=self.voice, **_EDGE_TTS_NETWORK_KWARGS, **extra_kwargs)
                 mp3_buf = bytearray()
                 async for chunk in comm.stream():
-                    if self._closed.is_set() or (expected_gen is not None and expected_gen != self._generation):
-                        return b""
+                    if self._is_stale(expected_gen):
+                        return b"", False
                     if chunk.get("type") == "audio":
                         data = chunk.get("data")
                         if data:
                             mp3_buf.extend(data)
                 if mp3_buf:
-                    return bytes(mp3_buf)
+                    return bytes(mp3_buf), bool(extra_kwargs)
             except asyncio.CancelledError:
-                return b""
+                return b"", False
             except Exception as exc:
                 last_exc = exc
                 logger.warning("edge-tts: попытка %d не удалась (%s: %s)", idx + 1, type(exc).__name__, exc)
@@ -794,7 +965,7 @@ class EdgeTTSVoiceEngine:
 
         if last_exc is not None:
             raise last_exc
-        return b""
+        return b"", False
 
     def _decode_mp3_to_pcm(self, mp3_bytes: bytes) -> np.ndarray:
         if not mp3_bytes:
@@ -808,14 +979,27 @@ class EdgeTTSVoiceEngine:
         raw = np.frombuffer(decoded.samples, dtype=np.float32)
         return _smooth_edges(_trim_silence(raw, self.sample_rate), self.sample_rate)
 
-    def _synthesize_pcm(self, text: str, gen: int) -> np.ndarray:
-        """Выполняется в пуле потоков: скачивает MP3 у edge-tts и декодирует его в PCM."""
+    def _cache_key(self, text: str, rate: str | None = None) -> str:
+        return PhraseCache.make_key(text, self.voice, rate or self.rate, self.pitch, self.sample_rate)
+
+    def _synthesize_pcm(self, text: str, gen: int | None) -> np.ndarray:
+        """Выполняется в пуле потоков: берёт фразу из кэша или скачивает MP3 у edge-tts и декодирует."""
         if self._is_stale(gen):
             return np.zeros(0, dtype=np.float32)
-        mp3_bytes = asyncio.run(self._fetch_mp3_async(text, expected_gen=gen))
+        rate = self.rate
+        cache = self._cache if self._cache is not None and self._cache.accepts(text) else None
+        key = self._cache_key(text, rate) if cache is not None else ""
+        if cache is not None:
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
+        mp3_bytes, exact = asyncio.run(self._fetch_mp3_async(text, rate, expected_gen=gen))
         if not mp3_bytes or self._is_stale(gen):
             return np.zeros(0, dtype=np.float32)
-        return self._decode_mp3_to_pcm(mp3_bytes)
+        pcm = self._decode_mp3_to_pcm(mp3_bytes)
+        if cache is not None and exact:
+            cache.put(key, pcm)
+        return pcm
 
     def _wait_for_pcm(self, gen: int, future: Future[np.ndarray]) -> np.ndarray | None:
         waited_from = time.monotonic()
@@ -865,14 +1049,25 @@ class EdgeTTSVoiceEngine:
         except Exception:
             pass
 
-    def _play_pcm(self, pcm: np.ndarray, gen: int) -> None:
+    def _apply_volume(self, pcm: np.ndarray) -> np.ndarray:
+        gain = self._volume
+        if abs(gain - 1.0) < 1e-3 or pcm.size == 0:
+            return pcm
+        out = pcm * np.float32(gain)
+        peak = float(np.max(np.abs(out)))
+        if peak > 0.98:
+            out *= np.float32(0.98 / peak)  # громче, но без хрипа от перегруза
+        return out
+
+    def _play_pcm(self, pcm: np.ndarray, gen: int, is_cue: bool = False) -> None:
         block_samples = max(256, int(self.sample_rate * PLAYBACK_BLOCK_SEC))
         stream = self._ensure_stream()
-        if TIMING_LOGS and not self._batch_first_sound_logged:
-            self._batch_first_sound_logged = True
-            first_ms = (time.monotonic() - self._batch_started_at) * 1000
+        if TIMING_LOGS and not is_cue and not self._first_sound_logged and self._speech_started_at is not None:
+            self._first_sound_logged = True
+            first_ms = (time.monotonic() - self._speech_started_at) * 1000
             logger.info("[тайминг] первый звук через %d мс после первой фразы ответа", first_ms)
 
+        pcm = self._apply_volume(pcm)
         for start in range(0, pcm.size, block_samples):
             if self._abort_playback.is_set() or self._is_stale(gen):
                 return
@@ -890,7 +1085,7 @@ class EdgeTTSVoiceEngine:
             if item is None:
                 break
 
-            gen, future = item
+            gen, future, is_cue = item
             try:
                 if self._is_stale(gen):
                     future.cancel()
@@ -900,7 +1095,7 @@ class EdgeTTSVoiceEngine:
                         self._abort_playback.clear()
                 pcm = self._wait_for_pcm(gen, future)
                 if pcm is not None and pcm.size > 0:
-                    self._play_pcm(pcm, gen)
+                    self._play_pcm(pcm, gen, is_cue)
             except Exception:
                 if not self._abort_playback.is_set() and not self._closed.is_set():
                     logger.exception("Ошибка синтеза или вывода речи edge-tts")

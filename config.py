@@ -43,6 +43,16 @@ EDGE_TTS_SAMPLE_RATE: int = 24_000
 TTS_SYNTH_CONCURRENCY: int = 2
 # Пауза между предложениями внутри одного ответа, сек
 TTS_INTER_SENTENCE_PAUSE_SEC: float = 0.12
+# Кэш озвученных коротких фраз: звучат мгновенно и без интернета. None — кэш выключен
+TTS_CACHE_DIR: Path | None = BASE_DIR / "tts_cache"
+TTS_CACHE_MAX_FILES: int = 300
+# Скорость и громкость, заданные голосом («говори быстрее», «тише»), хранятся здесь
+VOICE_SETTINGS_PATH: Path = BASE_DIR / "voice_settings.json"
+# Короткие звуковые сигналы: «принял команду» и тихий «тик», пока ИИ думает
+VOICE_CUES_ENABLED: bool = True
+# Через сколько секунд ожидания ответа ИИ начинать «тикать» и как часто
+VOICE_THINKING_CUE_AFTER_SEC: float = 2.0
+VOICE_THINKING_CUE_EVERY_SEC: float = 2.5
 
 # Распознавание речи (микрофон и Whisper)
 # Часть названия микрофона (например "USB"), None — микрофон Windows по умолчанию

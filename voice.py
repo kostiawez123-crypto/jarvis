@@ -22,8 +22,10 @@ from brain import EXIT_COMMANDS, get_ai_client
 from logger import get_logger, redact_secrets
 from security import register_hitl_handler
 from speech_phrases import (
+    CANCELLED_PHRASE,
     ERROR_REPLY_PREFIXES,
     EXIT_VOICE_COMMANDS,
+    PRECACHE_PHRASES,
     SOFT_EXIT_VOICE_COMMANDS,
     TTS_TECH_ERROR_PHRASE,
     WAKE_REPLIES,
@@ -33,7 +35,9 @@ from speech_phrases import (
     quick_replies_for,
     strip_leading_greeting,
 )
-from voice_engine import EdgeTTSVoiceEngine, SentenceStreamBuffer
+from tts_cache import PhraseCache
+from voice_engine import CODE_ON_SCREEN_PHRASE, EdgeTTSVoiceEngine, SentenceStreamBuffer
+from voice_settings import VoiceSettings, parse_voice_command
 
 if TYPE_CHECKING:
     from main import JarvisAssistant
@@ -239,6 +243,8 @@ class VoiceLoop:
         self._recent_greetings: list[str] = []
         self._noise_floor = 0.001
         self._stt_backoff_sec = STT_ERROR_BACKOFF_START_SEC
+        self._voice_settings = VoiceSettings.load(config.VOICE_SETTINGS_PATH, config.EDGE_TTS_RATE)
+        self._thinking_stop: threading.Event | None = None
 
     def _is_output_locked(self) -> bool:
         if self._muted.is_set():
@@ -265,15 +271,26 @@ class VoiceLoop:
             if self._tts_ready.is_set():
                 return
             try:
+                cache = None
+                if config.TTS_CACHE_DIR is not None:
+                    cache = PhraseCache(config.TTS_CACHE_DIR, max_files=config.TTS_CACHE_MAX_FILES)
+                    cache.prune()
                 self._tts = EdgeTTSVoiceEngine(
                     voice=config.EDGE_TTS_VOICE,
-                    rate=config.EDGE_TTS_RATE,
+                    rate=self._voice_settings.rate,
                     pitch=config.EDGE_TTS_PITCH,
                     sample_rate=config.EDGE_TTS_SAMPLE_RATE,
                     on_playback_start=self._on_tts_start,
                     on_playback_end=self._on_tts_end,
+                    cache=cache,
+                    volume=self._voice_settings.volume_gain,
                 )
-                logger.info("Синтезатор речи активирован: %s.", self._tts.backend_name)
+                logger.info(
+                    "Синтезатор речи активирован: %s, скорость %s, громкость ×%.2f.",
+                    self._tts.backend_name,
+                    self._voice_settings.rate,
+                    self._voice_settings.volume_gain,
+                )
             except Exception as exc:
                 self._tts = None
                 logger.warning("Синтезатор edge-tts недоступен (%s: %s).", type(exc).__name__, exc)
@@ -314,6 +331,60 @@ class VoiceLoop:
         if self._tts is None:
             return True
         return self._tts.wait_until_done(timeout=timeout)
+
+    def play_cue(self, name: str) -> None:
+        if config.VOICE_CUES_ENABLED and self._tts is not None and not self._stop.is_set():
+            self._tts.play_cue(name)
+
+    def _precache_phrases(self) -> None:
+        if self._tts is not None:
+            self._tts.precache(PRECACHE_PHRASES + (CODE_ON_SCREEN_PHRASE,))
+
+    def _start_thinking_cues(self) -> threading.Event:
+        """Сигнал «принял команду», а если ИИ думает долго — тихий «тик» каждые пару секунд.
+
+        Возвращает событие: set() останавливает тиканье (первое предложение ответа,
+        конец команды или голосовое подтверждение, во время которого слушаем микрофон).
+        """
+        stop = threading.Event()
+        if not config.VOICE_CUES_ENABLED or self._tts is None:
+            stop.set()
+            return stop
+        self.play_cue("ack")
+        self._thinking_stop = stop
+
+        def tick() -> None:
+            if stop.wait(config.VOICE_THINKING_CUE_AFTER_SEC):
+                return
+            while not stop.is_set() and not self._stop.is_set():
+                self.play_cue("thinking")
+                if stop.wait(config.VOICE_THINKING_CUE_EVERY_SEC):
+                    return
+
+        threading.Thread(target=tick, name="jarvis-thinking-cue", daemon=True).start()
+        return stop
+
+    def _stop_thinking_cues(self) -> None:
+        stop = self._thinking_stop
+        if stop is not None:
+            stop.set()
+
+    def _change_voice(self, action: str) -> str:
+        """«Говори быстрее», «тише» и т. п.: меняет голос сразу и запоминает настройку."""
+        settings = self._voice_settings
+        old_rate = settings.rate
+        changed, reply = settings.apply(action)
+        if changed and self._tts is not None:
+            self._tts.set_rate(settings.rate)
+            self._tts.set_volume(settings.volume_gain)
+            if not settings.save(config.VOICE_SETTINGS_PATH):
+                logger.warning("Не удалось сохранить настройки голоса в %s.", config.VOICE_SETTINGS_PATH)
+            logger.info("Голос: скорость %s, громкость ×%.2f.", settings.rate, settings.volume_gain)
+            if settings.rate != old_rate:
+                self._precache_phrases()  # готовые фразы — заново, уже с новой скоростью
+        logger.info("Джарвис > %s", reply)
+        self.speak(reply)
+        return reply
 
     def start(self) -> None:
         self._input_device, self._input_device_name = _select_input_device()
@@ -642,22 +713,32 @@ class VoiceLoop:
         if not effective_command:
             return self._speak_random_reply(WAKE_REPLIES)
 
-        quick = quick_replies_for(normalize_phrase(effective_command))
+        effective_norm = normalize_phrase(effective_command)
+        voice_action = parse_voice_command(effective_norm)
+        if voice_action is not None:
+            return self._change_voice(voice_action)
+
+        quick = quick_replies_for(effective_norm)
         if quick is not None:
             return self._speak_random_reply(quick)
 
         started = time.monotonic()
         first_sentence_logged = False
+        thinking = self._start_thinking_cues()
 
         def on_sentence(sentence: str) -> None:
             nonlocal first_sentence_logged
+            thinking.set()
             if config.VOICE_TIMING_LOGS and not first_sentence_logged:
                 first_sentence_logged = True
                 logger.info("[тайминг] первое предложение ответа от ИИ через %d мс", (time.monotonic() - started) * 1000)
             self.speak_sentence(sentence)
 
         stream_buf = SentenceStreamBuffer(on_sentence)
-        reply = self._execute_assistant_command(effective_command, on_token=stream_buf.push)
+        try:
+            reply = self._execute_assistant_command(effective_command, on_token=stream_buf.push)
+        finally:
+            thinking.set()
         stream_buf.flush()
 
         if reply and reply.lstrip().startswith(ERROR_REPLY_PREFIXES):
@@ -683,6 +764,7 @@ class VoiceLoop:
         if self._tts is None or self._stop.is_set():
             return False
 
+        self._stop_thinking_cues()  # пока ждём «да/нет», тиканье мешало бы микрофону
         self.speak(f"Подтверди выполнение: {action_desc}.")
         self.wait_until_spoken(timeout=6.0)
 
@@ -716,7 +798,8 @@ class VoiceLoop:
             break
 
         if not self._stop.is_set():
-            self.speak("Операция отменена.")
+            self.play_cue("cancel")
+            self.speak(CANCELLED_PHRASE)
             self.wait_until_spoken(timeout=4.0)
         return False
 
@@ -725,6 +808,7 @@ class VoiceLoop:
             self._init_tts()
             self._noise_floor = self._calibrate()
             self.play_startup_greeting(wait=True)
+            self._precache_phrases()
             logger.info("Голосовой интерфейс онлайн. Можете говорить прямо сейчас, сэр.")
 
             while not self._stop.is_set() and not getattr(self.assistant, "should_exit", False):

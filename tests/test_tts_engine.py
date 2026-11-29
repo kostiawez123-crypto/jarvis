@@ -114,3 +114,89 @@ def test_interrupt_drops_queued_sentences(engine):
     engine.enqueue_segment("новая фраза")
     assert engine.wait_until_done(timeout=3)
     assert engine.test_events == {"start": 2, "end": 2}
+
+
+def test_cue_plays_in_order_with_speech(engine):
+    engine.play_cue("ack")
+    engine.enqueue_segment("ответ")
+    assert engine.wait_until_done(timeout=5)
+
+    stream = FakeStream.instances[0]
+    lengths = _played_lengths(stream)
+    assert len(lengths) >= 2  # сигнал «принято» — две ноты, затем речь
+    assert lengths[-1] == 1000 + len("ответ"), "речь идёт после сигнала, а не поверх него"
+    assert engine.test_events == {"start": 1, "end": 1}
+
+
+def test_volume_is_applied_at_playback(engine):
+    engine.set_volume(0.5)
+    engine.enqueue_segment("тихо")
+    assert engine.wait_until_done(timeout=5)
+    peak = max(float(np.max(np.abs(b))) for b in FakeStream.instances[0].writes)
+    assert peak == pytest.approx(0.05, abs=1e-6)
+
+
+def test_loud_volume_never_clips(engine):
+    engine.set_volume(20.0)
+    engine.enqueue_segment("громко")
+    assert engine.wait_until_done(timeout=5)
+    peak = max(float(np.max(np.abs(b))) for b in FakeStream.instances[0].writes)
+    assert peak <= 0.98 + 1e-6
+
+
+@pytest.fixture
+def cached_engine(monkeypatch, tmp_path):
+    """Движок с настоящим кэшем на диске и поддельным edge-tts, считающим запросы."""
+    FakeStream.opened = 0
+    FakeStream.instances = []
+    monkeypatch.setattr(voice_engine.sd, "OutputStream", FakeStream)
+    calls: list[tuple[str, str]] = []
+
+    async def fake_fetch(self, text, rate, expected_gen=None):
+        calls.append((text, rate))
+        return b"mp3", True
+
+    monkeypatch.setattr(voice_engine.EdgeTTSVoiceEngine, "_fetch_mp3_async", fake_fetch)
+    monkeypatch.setattr(
+        voice_engine.EdgeTTSVoiceEngine,
+        "_decode_mp3_to_pcm",
+        lambda self, data: np.full(2400, 0.1, dtype=np.float32),
+    )
+    eng = voice_engine.EdgeTTSVoiceEngine(cache=voice_engine.PhraseCache(tmp_path))
+    eng.fetch_calls = calls
+    yield eng
+    eng.stop()
+
+
+def test_cached_phrase_is_not_downloaded_twice(cached_engine):
+    cached_engine.speak("Слушаю вас.")
+    assert cached_engine.wait_until_done(timeout=5)
+    cached_engine.speak("Слушаю вас.")
+    assert cached_engine.wait_until_done(timeout=5)
+    assert cached_engine.fetch_calls == [("Слушаю вас.", "+5%")]
+
+    cached_engine.set_rate("+15%")  # новая скорость — фраза озвучивается заново
+    cached_engine.speak("Слушаю вас.")
+    assert cached_engine.wait_until_done(timeout=5)
+    assert cached_engine.fetch_calls[-1] == ("Слушаю вас.", "+15%")
+
+
+def test_long_answers_are_not_cached(cached_engine):
+    long_text = "Это длинный ответ ИИ, " * 10
+    cached_engine.enqueue_segment(long_text)
+    cached_engine.enqueue_segment(long_text)
+    assert cached_engine.wait_until_done(timeout=5)
+    assert len(cached_engine.fetch_calls) == 2
+
+
+def test_precache_prepares_phrases_in_background(cached_engine):
+    cached_engine.precache(["Да, слушаю.", "Рад помочь."])
+    deadline = time.monotonic() + 3
+    while len(cached_engine.fetch_calls) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert sorted(t for t, _ in cached_engine.fetch_calls) == ["Да, слушаю.", "Рад помочь."]
+
+    cached_engine.speak("Да, слушаю.")
+    assert cached_engine.wait_until_done(timeout=5)
+    assert len(cached_engine.fetch_calls) == 2  # прозвучало из кэша
+    assert FakeStream.opened == 1

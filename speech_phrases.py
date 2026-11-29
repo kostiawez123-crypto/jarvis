@@ -132,6 +132,25 @@ JARVIS_JOKES: tuple[str, ...] = (
     "Моя любимая цифра — ноль целых ноль ошибок за смену.",
 )
 
+CANCELLED_PHRASE: str = "Операция отменена."
+
+# Фразы, которые озвучиваются заранее при запуске и потом звучат мгновенно (см. tts_cache)
+PRECACHE_PHRASES: tuple[str, ...] = (
+    *WAKE_REPLIES,
+    *HOW_ARE_YOU_REPLIES,
+    *THANKS_REPLIES,
+    *JARVIS_JOKES,
+    *(greeting for options in STARTUP_TTS_GREETINGS.values() for greeting in options),
+    TTS_TECH_ERROR_PHRASE,
+    CANCELLED_PHRASE,
+    "До связи.",
+    "Хорошо, говорю быстрее.",
+    "Хорошо, говорю медленнее.",
+    "Хорошо, говорю громче.",
+    "Хорошо, говорю тише.",
+    "Вернул обычный голос.",
+)
+
 
 def current_time_bucket(hour: int | None = None) -> str:
     if hour is None:

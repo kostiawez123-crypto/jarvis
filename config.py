@@ -38,11 +38,29 @@ EDGE_TTS_VOICE: str = "ru-RU-DmitryNeural"
 EDGE_TTS_RATE: str = "+5%"
 EDGE_TTS_PITCH: str = "-2Hz"
 EDGE_TTS_SAMPLE_RATE: int = 24_000
+# Сколько кусков ответа синтезировать одновременно (заранее, пока звучит текущий).
+# Больше 2 не ставьте: на частые параллельные соединения edge-tts отвечает обрывами.
+TTS_SYNTH_CONCURRENCY: int = 2
+# Пауза между предложениями внутри одного ответа, сек
+TTS_INTER_SENTENCE_PAUSE_SEC: float = 0.12
+
+# Распознавание речи (микрофон и Whisper)
+# Часть названия микрофона (например "USB"), None — микрофон Windows по умолчанию
+VOICE_INPUT_DEVICE: str | None = None
+# Подсказка Whisper: редкие слова, которые он должен узнавать. Слово «Джарвис» сюда
+# специально не входит: на шуме Whisper иногда «выдаёт» подсказку, и это будило бы ассистента.
+STT_PROMPT: str = "Чадыр-Лунга, Гагаузия, Молдова."
+# Сколько секунд после ответа Джарвис слушает без слова «Джарвис»
+VOICE_FOLLOWUP_SEC: float = 15.0
+# Писать в лог время распознавания, первого звука и пауз между фразами
+VOICE_TIMING_LOGS: bool = True
 
 # Параметры LLM / STT API (Groq)
 GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
 LLM_MODEL_ID: str = "openai/gpt-oss-120b"
 STT_MODEL_ID: str = "whisper-large-v3-turbo"
+# Сколько модель «думает» перед ответом: "low" заметно уменьшает задержку до первого слова
+LLM_REASONING_EFFORT: str | None = "low"
 
 # Погода: Open-Meteo (без API-ключа). Город по умолчанию — Чадыр-Лунга (Молдова)
 OPEN_METEO_FORECAST_URL: str = "https://api.open-meteo.com/v1/forecast"

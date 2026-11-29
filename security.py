@@ -51,6 +51,7 @@ SAFE_TOOLS: frozenset[str] = frozenset({
 
 WHITELISTED_TOOLS: frozenset[str] = SAFE_TOOLS | frozenset({
     "manage_application",
+    "install_steam_game",
     "manage_jarvis_memory",
     "manage_system_power",
 })
@@ -305,6 +306,12 @@ def classify_tool_call(func_name: str, accepted_args: dict[str, Any]) -> tuple[S
                 return SecurityLevel.CRITICAL, f"закрытие приложения {app_name}"
             return SecurityLevel.SAFE, f"закрытие приложения {app_name}"
         return SecurityLevel.FORBIDDEN, f"недопустимое действие '{action}' для manage_application"
+
+    if func_name == "install_steam_game":
+        game_name = str(accepted_args.get("game_name", "")).strip()
+        if not game_name:
+            return SecurityLevel.FORBIDDEN, "не указано название игры (game_name)"
+        return SecurityLevel.CRITICAL, f"установка игры '{game_name}' через Steam"
 
     if func_name == "manage_jarvis_memory":
         if action in _MEMORY_SAFE_ACTIONS:

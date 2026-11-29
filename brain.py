@@ -103,7 +103,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "function": {
             "name": "manage_application",
             "description": (
-                "Открывает или закрывает установленные программы и игры в ОС Windows."
+                "Открывает или закрывает уже установленные программы и игры в ОС Windows."
             ),
             "parameters": {
                 "type": "object",
@@ -124,6 +124,30 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["action", "app_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "install_steam_game",
+            "description": (
+                "Скачивает и устанавливает новую игру через клиент Steam "
+                "(используй только для установки ещё не установленных игр, для запуска уже установленных используй manage_application)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "game_name": {
+                        "type": "string",
+                        "description": (
+                            "Название игры для поиска в Steam. По возможности передавай официальное "
+                            "английское название игры (например, 'Counter-Strike 2', 'Dota 2', 'Cyberpunk 2077'), "
+                            "даже если пользователь произнёс его по-русски."
+                        ),
+                    },
+                },
+                "required": ["game_name"],
             },
         },
     },

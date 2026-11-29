@@ -11,7 +11,9 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 import winreg
 import winsound
@@ -474,8 +476,78 @@ _APP_INDEX_LOCK = threading.RLock()
 _APP_INDEX: dict[str, str] | None = None
 
 
+_STEAM_VDF_PATH_RE = re.compile(r'"path"\s+"([^"]+)"', re.IGNORECASE)
+_STEAM_ACF_APPID_RE = re.compile(r'"appid"\s+"(\d+)"', re.IGNORECASE)
+_STEAM_ACF_NAME_RE = re.compile(r'"name"\s+"([^"]+)"', re.IGNORECASE)
+
+
+def _get_steam_root_dir() -> Path | None:
+    """Находит корневую папку Steam через реестр Windows или стандартные пути."""
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for subkey in (r"Software\Valve\Steam", r"Software\WOW6432Node\Valve\Steam"):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    val, _ = winreg.QueryValueEx(key, "SteamPath")
+                    if val:
+                        candidate = Path(str(val))
+                        if candidate.is_dir():
+                            return candidate
+            except OSError:
+                continue
+
+    for fallback in (Path(r"C:\Program Files (x86)\Steam"), Path(r"D:\Steam")):
+        if fallback.is_dir():
+            return fallback
+    return None
+
+
+def _index_steam_games(index: dict[str, str]) -> None:
+    """Добавляет в индекс установленные игры Steam из libraryfolders.vdf и appmanifest_*.acf."""
+    try:
+        steam_root = _get_steam_root_dir()
+        if steam_root is None:
+            return
+
+        library_roots: list[Path] = [steam_root]
+        vdf_path = steam_root / "steamapps" / "libraryfolders.vdf"
+        if vdf_path.is_file():
+            try:
+                vdf_text = vdf_path.read_text(encoding="utf-8", errors="ignore")
+                for raw_path in _STEAM_VDF_PATH_RE.findall(vdf_text):
+                    lib_path = Path(raw_path.replace("\\\\", "\\"))
+                    if lib_path.is_dir() and lib_path not in library_roots:
+                        library_roots.append(lib_path)
+            except OSError:
+                pass
+
+        for lib_root in library_roots:
+            steamapps_dir = lib_root / "steamapps"
+            if not steamapps_dir.is_dir():
+                continue
+            try:
+                for acf in steamapps_dir.glob("appmanifest_*.acf"):
+                    if not acf.is_file():
+                        continue
+                    try:
+                        text = acf.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    appid_match = _STEAM_ACF_APPID_RE.search(text)
+                    name_match = _STEAM_ACF_NAME_RE.search(text)
+                    if not appid_match or not name_match:
+                        continue
+                    appid = appid_match.group(1).strip()
+                    game_name = name_match.group(1).strip().lower()
+                    if game_name and appid:
+                        index.setdefault(game_name, f"steam://rungameid/{appid}")
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+
 def build_app_index() -> dict[str, str]:
-    """Сканирует папки меню «Пуск» Windows и строит индекс ярлыков {имя: путь}."""
+    """Сканирует меню «Пуск», Рабочий стол и библиотеки Steam, строя индекс {имя: путь/URI}."""
     folders: list[Path] = [
         Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
         / "Microsoft"
@@ -489,19 +561,34 @@ def build_app_index() -> dict[str, str]:
             Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
         )
 
+    home = Path.home()
+    folders.extend([
+        home / "Desktop",
+        home / "OneDrive" / "Desktop",
+    ])
+
     index: dict[str, str] = {}
     for folder in folders:
-        if not folder.is_dir():
+        if not folder.exists() or not folder.is_dir():
             continue
         try:
-            for file in folder.rglob("*.lnk"):
+            for file in folder.rglob("*"):
+                if not file.is_file():
+                    continue
+                suffix = file.suffix.lower()
+                if suffix not in (".lnk", ".url"):
+                    continue
                 name = file.stem.strip().lower()
                 if not name or any(bad in name for bad in _SHORTCUT_BLACKLIST):
+                    continue
+                existing = index.get(name)
+                if existing is not None and existing.lower().endswith(".lnk") and suffix == ".url":
                     continue
                 index[name] = str(file)
         except OSError:
             continue
 
+    _index_steam_games(index)
     return index
 
 
@@ -607,14 +694,20 @@ def _close_app(norm_app: str, display_name: str) -> str:
             queries_to_try.append(mapped_stem)
 
     current_pid = os.getpid()
+    win_dir_norm = os.path.normcase(os.path.abspath(_WIN_DIR))
     stem_to_procs: dict[str, list[tuple[str, psutil.Process]]] = {}
 
-    for proc in psutil.process_iter(["pid", "name"]):
+    for proc in psutil.process_iter(["pid", "name", "exe"]):
         try:
             pid = proc.info.get("pid")
             raw_name = (proc.info.get("name") or "").strip()
             if not raw_name or pid == current_pid:
                 continue
+            exe_path = (proc.info.get("exe") or "").strip()
+            if exe_path:
+                exe_norm = os.path.normcase(os.path.abspath(exe_path))
+                if exe_norm == win_dir_norm or exe_norm.startswith(win_dir_norm + os.sep):
+                    continue
             proc_name = raw_name.lower()
             stem = proc_name[:-4] if proc_name.endswith(".exe") else proc_name
             if not stem:
@@ -633,7 +726,7 @@ def _close_app(norm_app: str, display_name: str) -> str:
         if sub is not None:
             matched_stem = sub
             break
-        fuzzy = difflib.get_close_matches(q, available_stems, n=1, cutoff=0.6)
+        fuzzy = difflib.get_close_matches(q, available_stems, n=1, cutoff=0.78)
         if fuzzy:
             matched_stem = fuzzy[0]
             break
@@ -1307,8 +1400,70 @@ def manage_jarvis_memory(action: str, fact: str = "") -> str:
         return f"Ошибка при работе с памятью Джарвиса: {exc}"
 
 
+def install_steam_game(game_name: str) -> str:
+    """Ищет игру в каталоге Steam и открывает окно её установки через steam://install/<appid>."""
+    clean_name = (game_name or "").strip()
+    if not clean_name:
+        return "Ошибка: не указано название игры (game_name)."
+
+    query = clean_name.lower()
+    index = _get_app_index()
+    steam_installed = {
+        k: v for k, v in index.items() if str(v).lower().startswith("steam://rungameid/")
+    }
+    if steam_installed:
+        installed_match = _search_app_index(query, steam_installed)
+        if installed_match is not None:
+            installed_name, _ = installed_match
+            if query == installed_name or query in installed_name or difflib.SequenceMatcher(None, query, installed_name).ratio() >= 0.75:
+                return f"Игра '{installed_name}' уже установлена на этом компьютере."
+
+    encoded_name = urllib.parse.quote(clean_name)
+    url = f"https://store.steampowered.com/api/storesearch/?term={encoded_name}&l=english&cc=US"
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "JarvisAssistant/1.0"})
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        return f"Ошибка при поиске игры '{clean_name}' в Steam Store: {exc}"
+
+    items = [
+        item for item in payload.get("items", [])
+        if isinstance(item, dict) and item.get("name") and str(item.get("id", "")).isdigit()
+    ]
+    if not items:
+        return f"Игра '{clean_name}' не найдена в магазине Steam."
+
+    chosen: dict[str, Any] | None = None
+    for item in items:
+        if str(item["name"]).strip().lower() == query:
+            chosen = item
+            break
+
+    if chosen is None:
+        names_map = {str(item["name"]).strip().lower(): item for item in items}
+        fuzzy = difflib.get_close_matches(query, list(names_map.keys()), n=1, cutoff=0.6)
+        if fuzzy:
+            chosen = names_map[fuzzy[0]]
+
+    if chosen is None:
+        chosen = items[0]
+
+    found_title = str(chosen["name"]).strip()
+    appid = str(chosen["id"]).strip()
+
+    try:
+        os.startfile(f"steam://install/{appid}")
+    except OSError as exc:
+        return f"Ошибка при открытии установки '{found_title}' (appid {appid}) в Steam: {exc}"
+
+    return f"Успешно: открыто окно установки игры '{found_title}' (AppID: {appid}) в клиенте Steam."
+
+
 TOOLS_MAP: dict[str, Callable[..., str]] = {
     "manage_application": manage_application,
+    "install_steam_game": install_steam_game,
     "control_system_volume": control_system_volume,
     "manage_system_power": manage_system_power,
     "search_or_open_web": search_or_open_web,

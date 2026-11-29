@@ -27,6 +27,7 @@ def get_default_user_name() -> str:
 # Параметры логирования (RotatingFileHandler)
 LOGS_DIR: Path = BASE_DIR / "logs"
 LOG_FILE_PATH: Path = LOGS_DIR / "jarvis.log"
+CRASH_LOG_PATH: Path = BASE_DIR / "crash.log"
 LOG_MAX_BYTES: int = 5 * 1024 * 1024  # 5 МБ
 LOG_BACKUP_COUNT: int = 2
 LOG_ENCODING: str = "utf-8"

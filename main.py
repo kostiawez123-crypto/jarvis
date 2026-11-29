@@ -2,9 +2,18 @@ from __future__ import annotations
 
 import os
 import sys
-for _stream_name in ("stdout", "stderr"):
-    if getattr(sys, _stream_name) is None:
-        setattr(sys, _stream_name, open(os.devnull, "w", encoding="utf-8"))
+import traceback
+from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+CRASH_LOG_PATH = _SCRIPT_DIR / "crash.log"
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(CRASH_LOG_PATH, "a", encoding="utf-8", buffering=1)
 
 import ctypes
 import logging
@@ -292,7 +301,8 @@ class JarvisAssistant:
         except (EOFError, KeyboardInterrupt, RuntimeError, OSError):
             pass
         finally:
-            self._exit_event.set()
+            if self._voice_loop is None or self.should_exit:
+                self._exit_event.set()
 
     def run(self, voice: bool = True) -> None:
         self._exit_event = threading.Event()
@@ -397,6 +407,12 @@ def main() -> int:
         logger.info("Завершение работы по сигналу прерывания.")
         return 0
     except Exception:
+        try:
+            with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write("\n=== Критическая ошибка в main() ===\n")
+                f.write(redact_secrets(traceback.format_exc()))
+        except Exception:
+            pass
         logger.critical(
             "Критическая необработанная ошибка в главном цикле Джарвиса",
             exc_info=True,

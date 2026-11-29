@@ -4,6 +4,7 @@ import logging
 import re
 import sys
 import threading
+import traceback
 from logging.handlers import RotatingFileHandler
 from typing import Any
 
@@ -126,6 +127,17 @@ def _flush_handlers() -> None:
             pass
 
 
+def _write_crash_log(header: str, exc_info: tuple[Any, Any, Any]) -> None:
+    try:
+        tb_text = "".join(traceback.format_exception(*exc_info))
+        safe_tb = redact_secrets(tb_text)
+        crash_path = getattr(config, "CRASH_LOG_PATH", config.BASE_DIR / "crash.log")
+        with open(crash_path, "a", encoding="utf-8") as f:
+            f.write(f"\n=== {header} ===\n{safe_tb}\n")
+    except Exception:
+        pass
+
+
 def install_global_exception_hooks() -> None:
     """Устанавливает перехватчики необработанных исключений для главного и фоновых потоков."""
     setup_logging()
@@ -136,6 +148,7 @@ def install_global_exception_hooks() -> None:
             if sys.__excepthook__ is not None:
                 sys.__excepthook__(exc_type, exc_value, exc_traceback)
             return
+        _write_crash_log("Необработанное исключение (MainThread)", (exc_type, exc_value, exc_traceback))
         crash_logger.critical(
             "Необработанное исключение в главном потоке",
             exc_info=(exc_type, exc_value, exc_traceback),
@@ -146,6 +159,10 @@ def install_global_exception_hooks() -> None:
         if args.exc_type is not None and issubclass(args.exc_type, KeyboardInterrupt):
             return
         thread_name = args.thread.name if args.thread is not None else "unknown"
+        _write_crash_log(
+            f"Необработанное исключение (поток {thread_name})",
+            (args.exc_type, args.exc_value, args.exc_traceback),
+        )
         crash_logger.critical(
             "Необработанное исключение в фоновом потоке '%s'",
             thread_name,

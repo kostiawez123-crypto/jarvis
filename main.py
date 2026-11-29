@@ -37,6 +37,9 @@ from brain import (
     get_ai_client,
     normalize_stt_text,
 )
+from speech_phrases import ERROR_REPLY_PREFIXES as ERROR_PREFIXES
+from speech_phrases import TTS_TECH_ERROR_PHRASE
+from speech_phrases import filter_reply_for_tts as _filter_reply_for_tts
 from tools import (
     MAX_FACTS,
     MAX_FACT_LEN,
@@ -51,8 +54,6 @@ from tools import (
 COMPRESS_THRESHOLD_CHARS = 12_000
 KEEP_RECENT = 6
 CLEAR_CONFIRM_TTL_SEC = 30.0
-ERROR_PREFIXES = ("❌", "⚠️")
-TTS_TECH_ERROR_PHRASE = "Сэр, возникла техническая ошибка. Детали выведены в терминал."
 
 MEMORY_COMMANDS = ("память", "факты", "покажи память")
 CLEAR_COMMANDS = ("забудь всё", "забудь все", "очисти память")
@@ -62,13 +63,6 @@ REMEMBER_PREFIXES = ("запомни, что ", "запомни что ", "за�
 
 def normalize(text: str) -> str:
     return (text or "").lower().strip(" .,!?\"'")
-
-
-def _filter_reply_for_tts(reply: str) -> str:
-    """Жёсткий фильтр: если ответ начинается с ❌ или ⚠️, озвучивает только короткую русскую фразу."""
-    if (reply or "").lstrip().startswith(ERROR_PREFIXES):
-        return TTS_TECH_ERROR_PHRASE
-    return reply or ""
 
 
 def _has_interactive_stdin() -> bool:

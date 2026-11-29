@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import queue
 import re
 import socket
 import threading
 import time
-from typing import Callable, Iterator
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from typing import Callable
 
 import aiohttp
 import edge_tts
@@ -26,9 +29,23 @@ logger = get_logger(__name__)
 
 DEFAULT_SAMPLE_RATE: int = config.EDGE_TTS_SAMPLE_RATE
 PLAYBACK_BLOCK_SEC: float = 0.02
-INTER_SENTENCE_PAUSE_SEC: float = 0.12
+INTER_SENTENCE_PAUSE_SEC: float = config.TTS_INTER_SENTENCE_PAUSE_SEC
 END_TAIL_SEC: float = 0.06
 MAX_SPOKEN_CHARS: int = 900
+SYNTH_CONCURRENCY: int = config.TTS_SYNTH_CONCURRENCY
+# Первое предложение ответа озвучивается сразу, остальные склеиваются в куски по 140–260 символов:
+# каждый кусок — отдельное соединение с edge-tts, а частые соединения сервис Microsoft обрывает.
+TARGET_SEGMENT_CHARS: int = 140
+MAX_SEGMENT_CHARS: int = 260
+# Таймауты и повторы внутри edge-tts. По умолчанию там до 60 с ожидания и 1+2 с пауз
+# между повторами — отсюда паузы по 10–20 секунд посреди ответа.
+EDGE_TTS_CONNECT_TIMEOUT_SEC: int = 5
+EDGE_TTS_RECEIVE_TIMEOUT_SEC: int = 8
+EDGE_TTS_MAX_RETRIES: int = 1
+EDGE_TTS_RETRY_DELAY_SEC: float = 0.3
+SILENCE_TRIM_THRESHOLD: float = 0.004
+SILENCE_KEEP_SEC: float = 0.04
+TIMING_LOGS: bool = config.VOICE_TIMING_LOGS
 
 _EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
@@ -365,11 +382,15 @@ class SentenceStreamBuffer:
     """Потоковый буфер-накопитель токенов от LLM с нарезкой по целым предложениям.
 
     Гарантирует вызов clean_for_speech строго один раз на каждый отдаваемый сегмент.
+    Первое предложение отдаётся сразу (чтобы Джарвис начал говорить как можно раньше),
+    а следующие склеиваются в куски по TARGET_SEGMENT_CHARS–MAX_SEGMENT_CHARS символов:
+    каждый кусок — отдельный запрос к edge-tts, и россыпь мелких запросов даёт паузы.
     """
 
     def __init__(self, on_sentence: Callable[[str], None]) -> None:
         self._on_sentence = on_sentence
         self._buf = ""
+        self._held = ""
         self._emitted_count = 0
         self._suppressed_error_stream = False
 
@@ -396,14 +417,26 @@ class SentenceStreamBuffer:
                 return True
         return False
 
+    def _deliver(self, cleaned: str) -> None:
+        self._emitted_count += 1
+        self._on_sentence(cleaned)
+
     def _emit_segment(self, raw_segment: str) -> None:
         cleaned = clean_for_speech(raw_segment)
         if not cleaned:
             return
         if not re.search(r"[A-Za-zА-ЯЁа-яё0-9]", cleaned):
             return
-        self._emitted_count += 1
-        self._on_sentence(cleaned)
+        if self._emitted_count == 0 and not self._held:
+            self._deliver(cleaned)  # первое предложение — сразу, чтобы Джарвис начал говорить
+            return
+        if self._held and len(self._held) + 1 + len(cleaned) > MAX_SEGMENT_CHARS:
+            self._deliver(self._held)
+            self._held = ""
+        self._held = f"{self._held} {cleaned}" if self._held else cleaned
+        if len(self._held) >= TARGET_SEGMENT_CHARS:
+            held, self._held = self._held, ""
+            self._deliver(held)
 
     def _drain_complete(self) -> None:
         while self._buf:
@@ -471,27 +504,72 @@ class SentenceStreamBuffer:
     def flush(self) -> None:
         if self._suppressed_error_stream:
             self._buf = ""
+            self._held = ""
             return
         self._drain_complete()
         if self._buf.strip():
             self._emit_segment(self._buf)
         self._buf = ""
+        if self._held:
+            held, self._held = self._held, ""
+            self._deliver(held)
 
 
 def split_sentences(raw_text: str) -> list[str]:
     """Разбивает сырой текст на предложения, вызывая clean_for_speech строго 1 раз на каждый сегмент."""
-    raw_segments: list[str] = []
-    buf = SentenceStreamBuffer(raw_segments.append)
+    segments: list[str] = []
+    buf = SentenceStreamBuffer(segments.append)
     buf.push(raw_text or "")
     buf.flush()
+    return segments
 
-    merged: list[str] = []
-    for seg in raw_segments:
-        if merged and len(seg) < 22 and len(merged[-1]) + 1 + len(seg) <= 180:
-            merged[-1] = f"{merged[-1]} {seg}"
-        else:
-            merged.append(seg)
-    return merged
+
+class _IPv4Communicate(edge_tts.Communicate):
+    """edge-tts с принудительным IPv4 и новым соединением на каждую внутреннюю попытку.
+
+    Раньше в edge-tts передавался один готовый коннектор. После ошибки 403 (edge-tts так
+    подстраивается под сдвиг часов) или обрыва связи его внутренний повтор брал уже закрытый
+    коннектор и падал с «Session is closed», теряя несколько секунд на каждую такую фразу.
+    """
+
+    @property
+    def connector(self) -> aiohttp.TCPConnector:
+        return aiohttp.TCPConnector(family=socket.AF_INET)
+
+    @connector.setter
+    def connector(self, _value: object) -> None:
+        pass
+
+
+def _supported_edge_tts_kwargs() -> dict[str, float]:
+    """Таймауты и повторы есть только в новых версиях edge-tts — передаём то, что поддерживается."""
+    wanted = {
+        "connect_timeout": EDGE_TTS_CONNECT_TIMEOUT_SEC,
+        "receive_timeout": EDGE_TTS_RECEIVE_TIMEOUT_SEC,
+        "max_retries": EDGE_TTS_MAX_RETRIES,
+        "retry_delay": EDGE_TTS_RETRY_DELAY_SEC,
+    }
+    try:
+        params = inspect.signature(edge_tts.Communicate.__init__).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {k: v for k, v in wanted.items() if k in params}
+
+
+_EDGE_TTS_NETWORK_KWARGS = _supported_edge_tts_kwargs()
+
+
+def _trim_silence(samples: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Срезает тишину, которую edge-tts добавляет в начало и конец каждого фрагмента."""
+    if samples.size == 0:
+        return samples
+    active = np.flatnonzero(np.abs(samples) > SILENCE_TRIM_THRESHOLD)
+    if active.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    keep = int(sample_rate * SILENCE_KEEP_SEC)
+    start = max(0, int(active[0]) - keep)
+    end = min(samples.size, int(active[-1]) + 1 + keep)
+    return samples[start:end]
 
 
 def _smooth_edges(samples: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -509,8 +587,10 @@ def _smooth_edges(samples: np.ndarray, sample_rate: int) -> np.ndarray:
 class EdgeTTSVoiceEngine:
     """Потокобезопасный движок синтеза речи и FIFO-очереди воспроизведения на базе edge-tts.
 
-    Предложения синтезируются конвейерно (префетч следующего предложения во время воспроизведения
-    текущего) с чистым звуком без DSP-фильтров и мгновенным прерыванием через interrupt().
+    Несколько предложений синтезируются параллельно (до config.TTS_SYNTH_CONCURRENCY),
+    а проигрываются строго по порядку через одно открытое аудиоустройство. Так следующее
+    предложение обычно уже готово к моменту, когда заканчивается текущее, и паузы между
+    фразами почти не слышны. interrupt() мгновенно обрывает и синтез, и воспроизведение.
     """
 
     def __init__(
@@ -521,7 +601,6 @@ class EdgeTTSVoiceEngine:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         on_playback_start: Callable[[], None] | None = None,
         on_playback_end: Callable[[], None] | None = None,
-        on_playback_chunk: Callable[[np.ndarray, int], None] | None = None,
     ) -> None:
         self.voice = voice
         self.rate = rate
@@ -529,32 +608,28 @@ class EdgeTTSVoiceEngine:
         self.sample_rate = int(sample_rate)
         self._on_playback_start = on_playback_start
         self._on_playback_end = on_playback_end
-        self._on_playback_chunk = on_playback_chunk
 
-        self._synth_queue: queue.Queue[tuple[int, str] | None] = queue.Queue()
-        self._play_queue: queue.Queue[tuple[int, np.ndarray] | None] = queue.Queue()
+        self._executor = ThreadPoolExecutor(
+            max_workers=max(1, SYNTH_CONCURRENCY),
+            thread_name_prefix="jarvis-edgetts-synth",
+        )
+        self._play_queue: queue.Queue[tuple[int, Future[np.ndarray]] | None] = queue.Queue()
         self._state_lock = threading.Lock()
         self._idle_cond = threading.Condition(self._state_lock)
         self._generation = 0
         self._unfinished_segments = 0
         self._batch_notified = False
+        self._batch_started_at = 0.0
+        self._batch_first_sound_logged = False
         self._abort_playback = threading.Event()
         self._closed = threading.Event()
-        self._active_stream: sd.OutputStream | None = None
-        self._async_loop: asyncio.AbstractEventLoop | None = None
-        self._active_synth_task: asyncio.Task[bytes] | None = None
+        self._out_stream: sd.OutputStream | None = None
 
-        self._synth_worker = threading.Thread(
-            target=self._synth_worker_loop,
-            name="jarvis-edgetts-synth",
-            daemon=True,
-        )
         self._play_worker = threading.Thread(
             target=self._play_worker_loop,
             name="jarvis-edgetts-play",
             daemon=True,
         )
-        self._synth_worker.start()
         self._play_worker.start()
 
     @property
@@ -584,7 +659,7 @@ class EdgeTTSVoiceEngine:
         return True
 
     def enqueue_segment(self, cleaned_segment: str) -> None:
-        """Ставит в очередь уже очищенный через clean_for_speech сегмент (без повторной очистки)."""
+        """Ставит в очередь уже очищенный через clean_for_speech сегмент и сразу запускает его синтез."""
         if self._closed.is_set():
             return
         seg = (cleaned_segment or "").strip()
@@ -592,14 +667,19 @@ class EdgeTTSVoiceEngine:
             return
         notify_start = False
         with self._state_lock:
+            if self._closed.is_set():
+                return
             if self._unfinished_segments == 0:
                 self._abort_playback.clear()
                 if not self._batch_notified:
                     self._batch_notified = True
+                    self._batch_started_at = time.monotonic()
+                    self._batch_first_sound_logged = False
                     notify_start = True
             self._unfinished_segments += 1
             gen = self._generation
-            self._synth_queue.put((gen, seg))
+            future = self._executor.submit(self._synthesize_pcm, seg, gen)
+            self._play_queue.put((gen, future))
             self._idle_cond.notify_all()
         if notify_start and self._on_playback_start is not None:
             try:
@@ -611,9 +691,11 @@ class EdgeTTSVoiceEngine:
         """Разбивает сырой текст на предложения (1x clean_for_speech на сегмент) и ставит в очередь."""
         if self._closed.is_set():
             return
-        sentences = split_sentences(text)
-        for sentence in sentences:
+        for sentence in split_sentences(text):
             self.enqueue_segment(sentence)
+
+    def _is_stale(self, gen: int) -> bool:
+        return self._closed.is_set() or gen != self._generation
 
     def _finish_one_segment(self) -> None:
         notify_end = False
@@ -640,21 +722,12 @@ class EdgeTTSVoiceEngine:
             drained = 0
             while True:
                 try:
-                    item = self._synth_queue.get_nowait()
-                    self._synth_queue.task_done()
-                    if item is not None:
-                        drained += 1
-                except queue.Empty:
-                    break
-
-            while True:
-                try:
                     item = self._play_queue.get_nowait()
-                    self._play_queue.task_done()
-                    if item is not None:
-                        drained += 1
                 except queue.Empty:
                     break
+                if item is not None:
+                    item[1].cancel()
+                    drained += 1
 
             if drained > 0:
                 self._unfinished_segments = max(0, self._unfinished_segments - drained)
@@ -663,16 +736,8 @@ class EdgeTTSVoiceEngine:
                 self._batch_notified = False
                 notify_end = True
 
-            loop = self._async_loop
-            task = self._active_synth_task
-            stream = self._active_stream
+            stream = self._out_stream
             self._idle_cond.notify_all()
-
-        if loop is not None and task is not None and not task.done():
-            try:
-                loop.call_soon_threadsafe(task.cancel)
-            except Exception:
-                pass
 
         if stream is not None:
             try:
@@ -689,10 +754,8 @@ class EdgeTTSVoiceEngine:
     def stop(self) -> None:
         self._closed.set()
         self.interrupt()
-        self._synth_queue.put(None)
         self._play_queue.put(None)
-        if self._synth_worker.is_alive():
-            self._synth_worker.join(timeout=2.0)
+        self._executor.shutdown(wait=False, cancel_futures=True)
         if self._play_worker.is_alive():
             self._play_worker.join(timeout=2.0)
 
@@ -709,14 +772,8 @@ class EdgeTTSVoiceEngine:
             if expected_gen is not None and expected_gen != self._generation:
                 return b""
 
-            connector = aiohttp.TCPConnector(family=socket.AF_INET)
             try:
-                comm = edge_tts.Communicate(
-                    text,
-                    voice=self.voice,
-                    connector=connector,
-                    **extra_kwargs,
-                )
+                comm = _IPv4Communicate(text, voice=self.voice, **_EDGE_TTS_NETWORK_KWARGS, **extra_kwargs)
                 mp3_buf = bytearray()
                 async for chunk in comm.stream():
                     if self._closed.is_set() or (expected_gen is not None and expected_gen != self._generation):
@@ -731,11 +788,9 @@ class EdgeTTSVoiceEngine:
                 return b""
             except Exception as exc:
                 last_exc = exc
+                logger.warning("edge-tts: попытка %d не удалась (%s: %s)", idx + 1, type(exc).__name__, exc)
                 if idx < len(attempts) - 1:
                     await asyncio.sleep(0.15)
-            finally:
-                if not connector.closed:
-                    await connector.close()
 
         if last_exc is not None:
             raise last_exc
@@ -751,142 +806,113 @@ class EdgeTTSVoiceEngine:
             sample_rate=self.sample_rate,
         )
         raw = np.frombuffer(decoded.samples, dtype=np.float32)
-        return _smooth_edges(raw, self.sample_rate)
+        return _smooth_edges(_trim_silence(raw, self.sample_rate), self.sample_rate)
 
-    def synthesize_array(self, text: str, *, already_cleaned: bool = False) -> tuple[np.ndarray, int]:
-        """Синтезирует текст в float32 PCM-массив (удобно для прямых тестов и проверок)."""
-        cleaned = text.strip() if already_cleaned else clean_for_speech(text)
-        if not cleaned:
-            return np.zeros(0, dtype=np.float32), self.sample_rate
-        mp3_bytes = asyncio.run(self._fetch_mp3_async(cleaned))
-        return self._decode_mp3_to_pcm(mp3_bytes), self.sample_rate
+    def _synthesize_pcm(self, text: str, gen: int) -> np.ndarray:
+        """Выполняется в пуле потоков: скачивает MP3 у edge-tts и декодирует его в PCM."""
+        if self._is_stale(gen):
+            return np.zeros(0, dtype=np.float32)
+        mp3_bytes = asyncio.run(self._fetch_mp3_async(text, expected_gen=gen))
+        if not mp3_bytes or self._is_stale(gen):
+            return np.zeros(0, dtype=np.float32)
+        return self._decode_mp3_to_pcm(mp3_bytes)
 
-    def _synth_worker_loop(self) -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        with self._state_lock:
-            self._async_loop = loop
-        try:
-            while not self._closed.is_set():
-                item = self._synth_queue.get()
-                if item is None:
-                    self._synth_queue.task_done()
-                    break
-
-                gen, segment = item
-                handed_off = False
-                try:
-                    with self._state_lock:
-                        if self._closed.is_set() or gen != self._generation:
-                            continue
-
-                    task = loop.create_task(self._fetch_mp3_async(segment, expected_gen=gen))
-                    with self._state_lock:
-                        self._active_synth_task = task
-                    try:
-                        mp3_bytes = loop.run_until_complete(task)
-                    finally:
-                        with self._state_lock:
-                            if self._active_synth_task is task:
-                                self._active_synth_task = None
-
-                    if not mp3_bytes or self._closed.is_set() or gen != self._generation:
-                        continue
-
-                    pcm = self._decode_mp3_to_pcm(mp3_bytes)
-                    if pcm.size == 0 or self._closed.is_set() or gen != self._generation:
-                        continue
-
-                    with self._state_lock:
-                        if self._closed.is_set() or gen != self._generation:
-                            continue
-                        self._play_queue.put((gen, pcm))
-                        handed_off = True
-                except Exception:
-                    if not self._abort_playback.is_set() and not self._closed.is_set():
-                        logger.exception("Ошибка синтеза речи edge-tts")
-                finally:
-                    self._synth_queue.task_done()
-                    if not handed_off:
-                        self._finish_one_segment()
-        finally:
+    def _wait_for_pcm(self, gen: int, future: Future[np.ndarray]) -> np.ndarray | None:
+        waited_from = time.monotonic()
+        was_ready = future.done()
+        while True:
+            if self._is_stale(gen):
+                future.cancel()
+                return None
             try:
-                loop.close()
-            except Exception:
-                pass
-            with self._state_lock:
-                self._async_loop = None
+                pcm = future.result(timeout=0.05)
+                break
+            except FutureTimeoutError:
+                continue
+            except CancelledError:
+                return None
+        if TIMING_LOGS and not was_ready and self._out_stream is not None:
+            waited_ms = (time.monotonic() - waited_from) * 1000
+            logger.info("[тайминг] пауза между фразами из-за синтеза: %d мс", waited_ms)
+        return pcm
 
-    def _play_chunked_stream(self, chunks: Iterator[np.ndarray], sample_rate: int, expected_gen: int) -> None:
-        block_samples = max(256, int(sample_rate * PLAYBACK_BLOCK_SEC))
-        out_stream: sd.OutputStream | None = None
+    def _ensure_stream(self) -> sd.OutputStream:
+        with self._state_lock:
+            stream = self._out_stream
+        if stream is not None:
+            return stream
+        stream = sd.OutputStream(samplerate=self.sample_rate, channels=1, dtype="float32")
+        stream.start()
+        with self._state_lock:
+            self._out_stream = stream
+        return stream
+
+    def _close_stream(self, abort: bool = False) -> None:
+        with self._state_lock:
+            stream = self._out_stream
+            self._out_stream = None
+        if stream is None:
+            return
         try:
-            for samples in chunks:
-                if self._abort_playback.is_set() or self._closed.is_set() or expected_gen != self._generation:
-                    break
-                if samples.size == 0:
-                    continue
-                if out_stream is None:
-                    out_stream = sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32")
-                    out_stream.start()
-                    with self._state_lock:
-                        self._active_stream = out_stream
+            if abort:
+                stream.abort()
+            else:
+                stream.stop()  # stop() дожидается, пока доиграет буфер
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
 
-                for start in range(0, samples.size, block_samples):
-                    if self._abort_playback.is_set() or self._closed.is_set() or expected_gen != self._generation:
-                        break
-                    block = np.ascontiguousarray(samples[start : start + block_samples], dtype=np.float32)
-                    if self._on_playback_chunk is not None:
-                        try:
-                            self._on_playback_chunk(block, sample_rate)
-                        except Exception:
-                            pass
-                    out_stream.write(block)
+    def _play_pcm(self, pcm: np.ndarray, gen: int) -> None:
+        block_samples = max(256, int(self.sample_rate * PLAYBACK_BLOCK_SEC))
+        stream = self._ensure_stream()
+        if TIMING_LOGS and not self._batch_first_sound_logged:
+            self._batch_first_sound_logged = True
+            first_ms = (time.monotonic() - self._batch_started_at) * 1000
+            logger.info("[тайминг] первый звук через %d мс после первой фразы ответа", first_ms)
 
-            if (
-                out_stream is not None
-                and not self._abort_playback.is_set()
-                and not self._closed.is_set()
-                and expected_gen == self._generation
-            ):
-                with self._state_lock:
-                    more_coming = self._unfinished_segments > 1
-                tail_sec = INTER_SENTENCE_PAUSE_SEC if more_coming else END_TAIL_SEC
-                drain = np.zeros(int(sample_rate * tail_sec), dtype=np.float32)
-                out_stream.write(drain)
-                self._abort_playback.wait(tail_sec)
-        finally:
-            with self._state_lock:
-                if self._active_stream is out_stream:
-                    self._active_stream = None
-            if out_stream is not None:
-                try:
-                    out_stream.stop()
-                    out_stream.close()
-                except Exception:
-                    pass
+        for start in range(0, pcm.size, block_samples):
+            if self._abort_playback.is_set() or self._is_stale(gen):
+                return
+            stream.write(np.ascontiguousarray(pcm[start : start + block_samples], dtype=np.float32))
+
+        with self._state_lock:
+            more_coming = self._unfinished_segments > 1
+        tail_sec = INTER_SENTENCE_PAUSE_SEC if more_coming else END_TAIL_SEC
+        if tail_sec > 0:
+            stream.write(np.zeros(int(self.sample_rate * tail_sec), dtype=np.float32))
 
     def _play_worker_loop(self) -> None:
-        while not self._closed.is_set():
+        while True:
             item = self._play_queue.get()
             if item is None:
-                self._play_queue.task_done()
                 break
 
-            gen, pcm = item
+            gen, future = item
             try:
+                if self._is_stale(gen):
+                    future.cancel()
+                    continue
                 with self._state_lock:
-                    if self._closed.is_set() or gen != self._generation:
-                        continue
-                    self._abort_playback.clear()
-
-                self._play_chunked_stream(iter((pcm,)), self.sample_rate, expected_gen=gen)
+                    if gen == self._generation:
+                        self._abort_playback.clear()
+                pcm = self._wait_for_pcm(gen, future)
+                if pcm is not None and pcm.size > 0:
+                    self._play_pcm(pcm, gen)
             except Exception:
                 if not self._abort_playback.is_set() and not self._closed.is_set():
-                    logger.exception("Ошибка вывода аудио edge-tts")
+                    logger.exception("Ошибка синтеза или вывода речи edge-tts")
             finally:
-                self._play_queue.task_done()
+                if self._abort_playback.is_set() or self._closed.is_set():
+                    self._close_stream(abort=True)
+                else:
+                    with self._state_lock:
+                        nothing_left = self._unfinished_segments <= 1
+                    if nothing_left:
+                        # Ответ закончился: закрываем устройство с дожиданием буфера, чтобы
+                        # on_playback_end сработал, когда звук действительно доиграл.
+                        self._close_stream()
                 self._finish_one_segment()
-
-
-VoiceEngine = EdgeTTSVoiceEngine
+        self._close_stream(abort=True)

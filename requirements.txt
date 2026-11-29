@@ -14,5 +14,6 @@ comtypes>=1.4.0
 sounddevice>=0.4.6
 numpy>=1.26
 edge-tts>=7.0.0
+aiohttp>=3.9
 num2words>=0.5.13
 miniaudio>=1.59

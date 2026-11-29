@@ -301,7 +301,9 @@ def classify_tool_call(func_name: str, accepted_args: dict[str, Any]) -> tuple[S
         if action in _APP_CRITICAL_ACTIONS:
             if _is_blocked_system_process(app_name):
                 return SecurityLevel.FORBIDDEN, f"закрытие системного процесса '{app_name}' запрещено"
-            return SecurityLevel.CRITICAL, f"закрытие приложения {app_name}"
+            if config.CONFIRM_APP_CLOSE:
+                return SecurityLevel.CRITICAL, f"закрытие приложения {app_name}"
+            return SecurityLevel.SAFE, f"закрытие приложения {app_name}"
         return SecurityLevel.FORBIDDEN, f"недопустимое действие '{action}' для manage_application"
 
     if func_name == "manage_jarvis_memory":

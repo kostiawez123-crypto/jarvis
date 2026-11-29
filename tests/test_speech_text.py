@@ -1,6 +1,7 @@
 """Тесты текстовой части голосового режима: без микрофона, колонок и сети."""
 
 import numpy as np
+import pytest
 
 import config
 import voice
@@ -105,6 +106,45 @@ def test_error_stream_is_suppressed():
 def test_split_sentences_matches_stream():
     text = "Первое предложение готово. Ок. Второе предложение тоже длинное и полное."
     assert voice_engine.split_sentences(text) == _stream(text, chunk=5)
+
+
+def test_numbered_list_is_read_without_numbers():
+    out = _stream("Вот шаги:\n1. Откройте браузер.\n2. Введите адрес сайта.\n3. Нажмите Enter.")
+    spoken = " ".join(out)
+    assert "Откройте браузер" in spoken and "Введите адрес" in spoken
+    assert "один" not in spoken and "два" not in spoken
+    assert all(len(s) > 5 for s in out)  # номер пункта не превращается в отдельную фразу
+
+
+def test_code_block_is_not_read_aloud():
+    text = "Вот пример.\n```python\nprint('привет')\nx = 1\n```\nГотово, сэр. Ещё пример:\n```\nls -la\n```"
+    out = _stream(text)
+    spoken = " ".join(out)
+    assert "print" not in spoken and "ls" not in spoken
+    assert spoken.count(voice_engine.CODE_ON_SCREEN_PHRASE) == 1
+    assert "Готово, сэр." in spoken
+
+
+def test_unclosed_code_block_is_dropped():
+    out = _stream("Смотрите.\n```\nwhile True:\n    pass")
+    assert out == ["Смотрите.", voice_engine.CODE_ON_SCREEN_PHRASE]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Билет стоит $15.", "пятнадцать долларов"),
+        ("Это 100 MDL.", "сто лей"),
+        ("Цена 3 €.", "три евро"),
+        ("Дом №5.", "номер пять"),
+        ("Ехать ~20 минут.", "около "),
+        ("Открой WhatsApp.", "Ватсап"),
+        ("Не пойду, т.к. дождь.", "так как"),
+        ("Чай → кофе.", "Чай, кофе"),
+    ],
+)
+def test_speech_cleanup(raw, expected):
+    assert expected in voice_engine.clean_for_speech(raw)
 
 
 def test_trim_silence_keeps_short_padding():

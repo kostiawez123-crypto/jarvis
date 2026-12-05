@@ -200,3 +200,79 @@ def test_precache_prepares_phrases_in_background(cached_engine):
     assert cached_engine.wait_until_done(timeout=5)
     assert len(cached_engine.fetch_calls) == 2  # прозвучало из кэша
     assert FakeStream.opened == 1
+
+
+# --- Запасной голос Windows, когда edge-tts не отвечает ----------------------
+
+class FakeLocalVoice:
+    voice_name = "Fake Pavel"
+
+    def __init__(self):
+        self.calls: list[tuple[str, int]] = []
+
+    def synthesize(self, text, rate_pct=0, timeout=15.0):
+        self.calls.append((text, rate_pct))
+        return np.full(1200, 0.3, dtype=np.float32)
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def fallback_engine(monkeypatch):
+    FakeStream.opened = 0
+    FakeStream.instances = []
+    monkeypatch.setattr(voice_engine.sd, "OutputStream", FakeStream)
+    monkeypatch.setattr(voice_engine, "EDGE_TTS_RETRY_AFTER_SEC", 0.3)
+    state = {"edge_ok": False, "fetches": 0}
+
+    async def fake_fetch(self, text, rate, expected_gen=None):
+        state["fetches"] += 1
+        if not state["edge_ok"]:
+            raise voice_engine.EdgeTTSUnavailable("нет звука за 3 с")
+        return b"mp3", True
+
+    monkeypatch.setattr(voice_engine.EdgeTTSVoiceEngine, "_fetch_mp3_async", fake_fetch)
+    monkeypatch.setattr(
+        voice_engine.EdgeTTSVoiceEngine,
+        "_decode_mp3_to_pcm",
+        lambda self, data: np.full(2400, 0.1, dtype=np.float32),
+    )
+    local = FakeLocalVoice()
+    eng = voice_engine.EdgeTTSVoiceEngine(local_voice=local)
+    eng.local = local
+    eng.state = state
+    yield eng
+    eng.stop()
+
+
+def test_edge_failure_switches_to_windows_voice_without_retrying(fallback_engine):
+    fallback_engine.speak("Первая фраза. Вторая фраза ответа, она подлиннее первой.")
+    assert fallback_engine.wait_until_done(timeout=5)
+    assert len(fallback_engine.local.calls) == 2, "обе фразы прозвучали запасным голосом"
+    assert fallback_engine.state["fetches"] <= 2, "после сбоя edge-tts не дёргаем его на каждую фразу"
+    assert fallback_engine.local.calls[0][1] == 5, "скорость +5% передаётся запасному голосу"
+    assert "Fake Pavel" in fallback_engine.backend_name
+
+
+def test_edge_comes_back_after_background_check(fallback_engine):
+    fallback_engine.speak("Проверка.")
+    assert fallback_engine.wait_until_done(timeout=5)
+    fallback_engine.state["edge_ok"] = True
+    time.sleep(0.35)  # прошло EDGE_TTS_RETRY_AFTER_SEC
+    assert fallback_engine._edge_usable() is False  # запускает фоновую проверку, пока говорим локально
+    deadline = time.monotonic() + 3
+    while not fallback_engine._edge_usable() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert fallback_engine._edge_usable()
+
+    local_before = len(fallback_engine.local.calls)
+    fallback_engine.speak("Снова основной голос.")
+    assert fallback_engine.wait_until_done(timeout=5)
+    assert len(fallback_engine.local.calls) == local_before
+
+
+def test_rate_pct_parsing():
+    assert voice_engine._rate_pct("+15%") == 15
+    assert voice_engine._rate_pct("-20%") == -20
+    assert voice_engine._rate_pct("") == 0

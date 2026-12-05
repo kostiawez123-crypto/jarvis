@@ -26,6 +26,7 @@ import config
 from logger import get_logger
 from tts_cache import PhraseCache
 from voice_cues import make_cue
+from windows_tts import WindowsSpeech
 
 logger = get_logger(__name__)
 
@@ -45,6 +46,11 @@ EDGE_TTS_CONNECT_TIMEOUT_SEC: int = 5
 EDGE_TTS_RECEIVE_TIMEOUT_SEC: int = 8
 EDGE_TTS_MAX_RETRIES: int = 1
 EDGE_TTS_RETRY_DELAY_SEC: float = 0.3
+EDGE_TTS_FIRST_AUDIO_TIMEOUT_SEC: float = config.EDGE_TTS_FIRST_AUDIO_TIMEOUT_SEC
+EDGE_TTS_RETRY_AFTER_SEC: float = config.EDGE_TTS_RETRY_AFTER_SEC
+# Проверочная фраза каждый раз новая: готовые фразы edge-tts отдаёт из своего кэша даже тогда,
+# когда новые тексты не озвучивает, и проверка ошибочно считала бы его рабочим.
+EDGE_TTS_PROBE_TEMPLATE: str = "Проверка связи номер {}."
 SILENCE_TRIM_THRESHOLD: float = 0.004
 SILENCE_KEEP_SEC: float = 0.04
 TIMING_LOGS: bool = config.VOICE_TIMING_LOGS
@@ -130,6 +136,10 @@ _SPEECH_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bYouTube\b", re.IGNORECASE), "Ютуб"),
     (re.compile(r"\bGitHub\b", re.IGNORECASE), "Гитхаб"),
     (re.compile(r"\bGoogle\b", re.IGNORECASE), "Гугл"),
+    (re.compile(r"(?<=\w)\.com\b", re.IGNORECASE), " точка ком"),
+    (re.compile(r"(?<=\w)\.ru\b", re.IGNORECASE), " точка ру"),
+    (re.compile(r"(?<=\w)\.org\b", re.IGNORECASE), " точка орг"),
+    (re.compile(r"(?<=\w)\.md\b", re.IGNORECASE), " точка эм дэ"),
     (re.compile(r"\bWindows\b", re.IGNORECASE), "Виндоус"),
     (re.compile(r"\bGroq\b", re.IGNORECASE), "Грок"),
     (re.compile(r"\bOpen-Meteo\b", re.IGNORECASE), "Оупен Метео"),
@@ -628,12 +638,12 @@ class _IPv4Communicate(edge_tts.Communicate):
         pass
 
 
-def _supported_edge_tts_kwargs() -> dict[str, float]:
+def _supported_edge_tts_kwargs(max_retries: int = EDGE_TTS_MAX_RETRIES) -> dict[str, float]:
     """Таймауты и повторы есть только в новых версиях edge-tts — передаём то, что поддерживается."""
     wanted = {
         "connect_timeout": EDGE_TTS_CONNECT_TIMEOUT_SEC,
         "receive_timeout": EDGE_TTS_RECEIVE_TIMEOUT_SEC,
-        "max_retries": EDGE_TTS_MAX_RETRIES,
+        "max_retries": max_retries,
         "retry_delay": EDGE_TTS_RETRY_DELAY_SEC,
     }
     try:
@@ -644,6 +654,17 @@ def _supported_edge_tts_kwargs() -> dict[str, float]:
 
 
 _EDGE_TTS_NETWORK_KWARGS = _supported_edge_tts_kwargs()
+# С запасным голосом не ждём внутренних повторов edge-tts: быстрее озвучить фразу локально
+_EDGE_TTS_FAST_KWARGS = _supported_edge_tts_kwargs(max_retries=0)
+
+
+class EdgeTTSUnavailable(RuntimeError):
+    """edge-tts не прислал звук вовремя."""
+
+
+def _rate_pct(rate: str) -> int:
+    match = re.fullmatch(r"\s*([+-]?\d+)\s*%\s*", rate or "")
+    return int(match.group(1)) if match else 0
 
 
 def _trim_silence(samples: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -681,6 +702,10 @@ class EdgeTTSVoiceEngine:
 
     Короткие фразы берутся из PhraseCache (если он передан), а звуковые сигналы
     (play_cue) идут через ту же очередь, поэтому никогда не накладываются на речь.
+
+    Если передан local_voice (голос Windows), то при сбое edge-tts фраза сразу
+    озвучивается им, а edge-tts пропускается EDGE_TTS_RETRY_AFTER_SEC секунд и потом
+    проверяется в фоне. Так Джарвис не молчит десятки секунд, когда сервис недоступен.
     """
 
     def __init__(
@@ -693,6 +718,7 @@ class EdgeTTSVoiceEngine:
         on_playback_end: Callable[[], None] | None = None,
         cache: PhraseCache | None = None,
         volume: float = 1.0,
+        local_voice: WindowsSpeech | None = None,
     ) -> None:
         self.voice = voice
         self.rate = rate
@@ -721,6 +747,11 @@ class EdgeTTSVoiceEngine:
         self._closed = threading.Event()
         self._out_stream: sd.OutputStream | None = None
         self._precache_token = 0
+        self._precache_texts: tuple[str, ...] = ()
+        self._local = local_voice
+        self._edge_lock = threading.Lock()
+        self._edge_down_until = 0.0
+        self._edge_probe_running = False
 
         self._play_worker = threading.Thread(
             target=self._play_worker_loop,
@@ -729,9 +760,19 @@ class EdgeTTSVoiceEngine:
         )
         self._play_worker.start()
 
+        if self._local is not None:
+            # Пока не известно, отвечает ли edge-tts, новые фразы говорит голос Windows
+            # (готовые фразы всё равно звучат из кэша). Проверка идёт в фоне около секунды.
+            self._edge_down_until = time.monotonic() + EDGE_TTS_RETRY_AFTER_SEC
+            self._edge_probe_running = True
+            threading.Thread(target=self._probe_edge, name="jarvis-edgetts-probe", daemon=True).start()
+
     @property
     def backend_name(self) -> str:
-        return f"edge-tts ({self.voice})"
+        name = f"edge-tts ({self.voice})"
+        if self._local is not None:
+            name += f", запасной голос Windows ({self._local.voice_name})"
+        return name
 
     @property
     def is_speaking(self) -> bool:
@@ -831,6 +872,7 @@ class EdgeTTSVoiceEngine:
         """
         if self._cache is None or self._closed.is_set():
             return
+        self._precache_texts = tuple(texts)
         segments: list[str] = []
         for text in texts:
             for seg in split_sentences(text):
@@ -856,6 +898,9 @@ class EdgeTTSVoiceEngine:
             # Не занимаем соединения с edge-tts, пока Джарвис отвечает
             while self.has_pending and not self._closed.is_set():
                 self._closed.wait(0.2)
+            if self._local is not None and not self._edge_usable():
+                logger.info("Подготовка фраз отложена: edge-tts недоступен, продолжу, когда он вернётся.")
+                return
             try:
                 self._synthesize_pcm(seg, None)
                 done += 1
@@ -928,31 +973,57 @@ class EdgeTTSVoiceEngine:
         self.interrupt()
         self._play_queue.put(None)
         self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._local is not None:
+            self._local.close()
         if self._play_worker.is_alive():
             self._play_worker.join(timeout=2.0)
 
     async def _fetch_mp3_async(self, text: str, rate: str, expected_gen: int | None = None) -> tuple[bytes, bool]:
         """Скачивает MP3. Второй элемент — True, если звук получен с нужной скоростью и высотой."""
-        attempts = (
-            {"rate": rate, "pitch": self.pitch},
-            {"rate": rate, "pitch": self.pitch},
-            {},
-        )
+        if self._local is not None:
+            # Есть запасной голос: одна быстрая попытка, без ожидания повторов
+            attempts: tuple[dict[str, str], ...] = ({"rate": rate, "pitch": self.pitch},)
+            network_kwargs = _EDGE_TTS_FAST_KWARGS
+            first_audio_timeout: float | None = EDGE_TTS_FIRST_AUDIO_TIMEOUT_SEC
+        else:
+            attempts = ({"rate": rate, "pitch": self.pitch}, {"rate": rate, "pitch": self.pitch}, {})
+            network_kwargs = _EDGE_TTS_NETWORK_KWARGS
+            first_audio_timeout = None
         last_exc: Exception | None = None
         for idx, extra_kwargs in enumerate(attempts):
             if self._is_stale(expected_gen):
                 return b"", False
 
             try:
-                comm = _IPv4Communicate(text, voice=self.voice, **_EDGE_TTS_NETWORK_KWARGS, **extra_kwargs)
+                comm = _IPv4Communicate(text, voice=self.voice, **network_kwargs, **extra_kwargs)
                 mp3_buf = bytearray()
-                async for chunk in comm.stream():
-                    if self._is_stale(expected_gen):
-                        return b"", False
-                    if chunk.get("type") == "audio":
-                        data = chunk.get("data")
-                        if data:
-                            mp3_buf.extend(data)
+                stream = comm.stream()
+                deadline = None if first_audio_timeout is None else time.monotonic() + first_audio_timeout
+                try:
+                    while True:
+                        if self._is_stale(expected_gen):
+                            return b"", False
+                        if deadline is not None and not mp3_buf:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise EdgeTTSUnavailable(f"нет звука за {first_audio_timeout:.0f} с")
+                            try:
+                                chunk = await asyncio.wait_for(stream.__anext__(), remaining)
+                            except asyncio.TimeoutError:
+                                raise EdgeTTSUnavailable(f"нет звука за {first_audio_timeout:.0f} с") from None
+                        else:
+                            chunk = await stream.__anext__()
+                        if chunk.get("type") == "audio":
+                            data = chunk.get("data")
+                            if data:
+                                mp3_buf.extend(data)
+                except StopAsyncIteration:
+                    pass
+                finally:
+                    try:
+                        await stream.aclose()
+                    except Exception:
+                        pass
                 if mp3_buf:
                     return bytes(mp3_buf), bool(extra_kwargs)
             except asyncio.CancelledError:
@@ -993,13 +1064,75 @@ class EdgeTTSVoiceEngine:
             cached = cache.get(key)
             if cached is not None:
                 return cached
-        mp3_bytes, exact = asyncio.run(self._fetch_mp3_async(text, rate, expected_gen=gen))
-        if not mp3_bytes or self._is_stale(gen):
+        if self._local is not None and not self._edge_usable():
+            return self._local_pcm(text, rate, gen)
+        try:
+            mp3_bytes, exact = asyncio.run(self._fetch_mp3_async(text, rate, expected_gen=gen))
+        except Exception as exc:
+            if self._local is None:
+                raise
+            self._mark_edge_down(exc)
+            return self._local_pcm(text, rate, gen)
+        if self._is_stale(gen):
             return np.zeros(0, dtype=np.float32)
+        if not mp3_bytes:
+            if self._local is None:
+                return np.zeros(0, dtype=np.float32)
+            self._mark_edge_down(EdgeTTSUnavailable("пустой ответ"))
+            return self._local_pcm(text, rate, gen)
         pcm = self._decode_mp3_to_pcm(mp3_bytes)
         if cache is not None and exact:
             cache.put(key, pcm)
         return pcm
+
+    # --- Запасной голос и проверка edge-tts -----------------------------------
+
+    def _local_pcm(self, text: str, rate: str, gen: int | None) -> np.ndarray:
+        if self._local is None or self._is_stale(gen):
+            return np.zeros(0, dtype=np.float32)
+        pcm = self._local.synthesize(text, _rate_pct(rate))
+        return _smooth_edges(_trim_silence(pcm, self.sample_rate), self.sample_rate)
+
+    def _mark_edge_down(self, exc: Exception) -> None:
+        with self._edge_lock:
+            was_up = self._edge_down_until == 0.0
+            self._edge_down_until = time.monotonic() + EDGE_TTS_RETRY_AFTER_SEC
+        if was_up:
+            logger.warning(
+                "edge-tts не отвечает (%s: %s). Говорю запасным голосом Windows, проверю edge-tts через %d с.",
+                type(exc).__name__, exc, EDGE_TTS_RETRY_AFTER_SEC,
+            )
+
+    def _edge_usable(self) -> bool:
+        """True — edge-tts можно звать прямо сейчас. Если пора проверить его снова, запускает проверку в фоне."""
+        with self._edge_lock:
+            if self._edge_down_until == 0.0:
+                return True
+            if time.monotonic() < self._edge_down_until or self._edge_probe_running or self._closed.is_set():
+                return False
+            self._edge_probe_running = True
+        threading.Thread(target=self._probe_edge, name="jarvis-edgetts-probe", daemon=True).start()
+        return False
+
+    def _probe_edge(self) -> None:
+        try:
+            mp3_bytes, _exact = asyncio.run(
+                self._fetch_mp3_async(EDGE_TTS_PROBE_TEMPLATE.format(int(time.time() * 1000) % 100_000), self.rate)
+            )
+            ok = bool(mp3_bytes)
+        except Exception as exc:
+            logger.warning(
+                "edge-tts не отвечает (%s), говорю голосом Windows. Снова проверю через %d с.",
+                type(exc).__name__, EDGE_TTS_RETRY_AFTER_SEC,
+            )
+            ok = False
+        with self._edge_lock:
+            self._edge_probe_running = False
+            self._edge_down_until = 0.0 if ok else time.monotonic() + EDGE_TTS_RETRY_AFTER_SEC
+        if ok:
+            logger.info("edge-tts отвечает, говорю основным голосом %s.", self.voice)
+            if self._precache_texts:
+                self.precache(self._precache_texts)
 
     def _wait_for_pcm(self, gen: int, future: Future[np.ndarray]) -> np.ndarray | None:
         waited_from = time.monotonic()

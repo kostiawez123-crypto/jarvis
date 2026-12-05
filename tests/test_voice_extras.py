@@ -123,3 +123,13 @@ def test_settings_persist_and_ignore_broken_file(tmp_path):
 )
 def test_voice_commands(phrase, action):
     assert parse_voice_command(phrase) == action
+
+
+# --- Запасной голос Windows -------------------------------------------------
+
+def test_sapi_rate_mapping():
+    from windows_tts import sapi_rate_for
+
+    assert sapi_rate_for(0) == 1
+    assert sapi_rate_for(45) > sapi_rate_for(5) > sapi_rate_for(-30)
+    assert -10 <= sapi_rate_for(-90) and sapi_rate_for(500) <= 10

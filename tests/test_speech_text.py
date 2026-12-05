@@ -29,6 +29,11 @@ def test_strip_leading_greeting():
     assert strip_leading_greeting("Привет, сэр, какая погода?") == "какая погода"
     assert strip_leading_greeting("Ты тут?") == ""
     assert strip_leading_greeting("открой браузер") == "открой браузер"
+    assert strip_leading_greeting("Эй, говори быстрее") == "говори быстрее"
+    assert strip_leading_greeting("Ну, тише") == "тише"
+    # Приветствие убирается только целым словом
+    assert strip_leading_greeting("Нужно купить хлеб") == "Нужно купить хлеб"
+    assert strip_leading_greeting("Хайп растёт") == "Хайп растёт"
 
 
 def test_quick_replies():
@@ -44,6 +49,18 @@ def test_wake_word_with_misrecognitions():
     assert voice.extract_wake_command("Скажи, Джарвис, который час") == (True, "Скажи который час")
     assert voice.extract_wake_command("Джарвис, Джарвис, пока!") == (True, "пока")
     assert voice.extract_wake_command("мама, где чай?") == (False, "мама, где чай")
+
+
+@pytest.mark.parametrize("heard", ["Эй, Джорвис, сколько времени?", "Джавис.", "Чарвис, открой браузер", "Javis, привет"])
+def test_wake_word_more_misrecognitions(heard):
+    assert voice.extract_wake_command(heard)[0]
+
+
+def test_prompt_echo_is_dropped_but_plain_wake_word_is_kept():
+    assert voice.is_hallucination("Джарвис, Чадыр-Лунга.")
+    assert voice.is_hallucination("Гагаузия, Молдова")
+    assert not voice.is_hallucination("Джарвис.")
+    assert not voice.is_hallucination("Джарвис, какая погода в Чадыр-Лунге?")
 
 
 def test_hallucination_filter_keeps_real_commands():
@@ -141,6 +158,7 @@ def test_unclosed_code_block_is_dropped():
         ("Открой WhatsApp.", "Ватсап"),
         ("Не пойду, т.к. дождь.", "так как"),
         ("Чай → кофе.", "Чай, кофе"),
+        ("Открой google.com.", "Гугл точка ком"),
     ],
 )
 def test_speech_cleanup(raw, expected):

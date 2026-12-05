@@ -38,6 +38,7 @@ from speech_phrases import (
 from tts_cache import PhraseCache
 from voice_engine import CODE_ON_SCREEN_PHRASE, EdgeTTSVoiceEngine, SentenceStreamBuffer
 from voice_settings import VoiceSettings, parse_voice_command
+from windows_tts import WindowsSpeech
 
 if TYPE_CHECKING:
     from main import JarvisAssistant
@@ -97,7 +98,8 @@ FOLLOWUP_SEC = config.VOICE_FOLLOWUP_SEC
 STT_MODEL = config.STT_MODEL_ID
 
 WAKE_RE = re.compile(
-    r"\b(джарвис\w*|джарвиз\w*|джервис\w*|джервиз\w*|жарвис\w*|жарвиз\w*|джарвес\w*|дарвис\w*|ярвис\w*|jarvis)\b",
+    r"\b(джарвис\w*|джарвиз\w*|джервис\w*|джервиз\w*|джорвис\w*|джорвиз\w*|джавис\w*|джарвес\w*|"
+    r"жарвис\w*|жарвиз\w*|чарвис\w*|дарвис\w*|ярвис\w*|jarvis|jarvys|jervis|javis)\b",
     re.IGNORECASE,
 )
 
@@ -132,7 +134,11 @@ def is_hallucination(text: str) -> bool:
     if norm in HALLUCINATION_EXACT:
         return True
     prompt_norm = normalize_phrase(config.STT_PROMPT)
-    return bool(prompt_norm) and norm == prompt_norm
+    if not prompt_norm or not norm:
+        return False
+    # Whisper на шуме повторяет подсказку целиком или её кусок («Джарвис, Чадыр-Лунга»).
+    # Одно слово «Джарвис» — это живое обращение, его не трогаем.
+    return norm == prompt_norm or (len(norm.split()) >= 2 and f" {norm} " in f" {prompt_norm} ")
 
 
 def extract_wake_command(text: str) -> tuple[bool, str]:
@@ -275,6 +281,9 @@ class VoiceLoop:
                 if config.TTS_CACHE_DIR is not None:
                     cache = PhraseCache(config.TTS_CACHE_DIR, max_files=config.TTS_CACHE_MAX_FILES)
                     cache.prune()
+                local_voice = None
+                if config.TTS_LOCAL_FALLBACK:
+                    local_voice = WindowsSpeech.create(config.TTS_LOCAL_VOICE, config.EDGE_TTS_SAMPLE_RATE)
                 self._tts = EdgeTTSVoiceEngine(
                     voice=config.EDGE_TTS_VOICE,
                     rate=self._voice_settings.rate,
@@ -284,6 +293,7 @@ class VoiceLoop:
                     on_playback_end=self._on_tts_end,
                     cache=cache,
                     volume=self._voice_settings.volume_gain,
+                    local_voice=local_voice,
                 )
                 logger.info(
                     "Синтезатор речи активирован: %s, скорость %s, громкость ×%.2f.",

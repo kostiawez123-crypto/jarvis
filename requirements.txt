@@ -1,5 +1,5 @@
 # Основной SDK и HTTP-клиент для работы с моделью openai/gpt-oss-120b и Whisper STT (Groq API)
-openai>=1.0.0
+openai>=1.0.0,<3  # openai 3.x перешёл на httpx2 и ломает httpx.Timeout в brain.py
 httpx>=0.27.0
 
 # Безопасное хранение API-ключей в системном Диспетчере учётных данных Windows

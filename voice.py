@@ -38,6 +38,8 @@ from speech_phrases import (
 from tts_cache import PhraseCache
 from voice_engine import CODE_ON_SCREEN_PHRASE, EdgeTTSVoiceEngine, SentenceStreamBuffer
 from voice_settings import VoiceSettings, parse_voice_command
+import piper_tts
+from piper_tts import PiperSpeech
 from windows_tts import WindowsSpeech
 
 if TYPE_CHECKING:
@@ -284,6 +286,9 @@ class VoiceLoop:
                 local_voice = None
                 if config.TTS_LOCAL_FALLBACK:
                     local_voice = WindowsSpeech.create(config.TTS_LOCAL_VOICE, config.EDGE_TTS_SAMPLE_RATE)
+                piper = None
+                if config.TTS_PIPER_VOICE:
+                    piper = PiperSpeech.create(config.TTS_PIPER_VOICE, config.EDGE_TTS_SAMPLE_RATE)
                 self._tts = EdgeTTSVoiceEngine(
                     voice=config.EDGE_TTS_VOICE,
                     rate=self._voice_settings.rate,
@@ -294,6 +299,7 @@ class VoiceLoop:
                     cache=cache,
                     volume=self._voice_settings.volume_gain,
                     local_voice=local_voice,
+                    piper=piper,
                 )
                 logger.info(
                     "Синтезатор речи активирован: %s, скорость %s, громкость ×%.2f.",
@@ -301,11 +307,27 @@ class VoiceLoop:
                     self._voice_settings.rate,
                     self._voice_settings.volume_gain,
                 )
+                self._install_piper_if_missing(piper)
             except Exception as exc:
                 self._tts = None
                 logger.warning("Синтезатор edge-tts недоступен (%s: %s).", type(exc).__name__, exc)
             finally:
                 self._tts_ready.set()
+
+    def _install_piper_if_missing(self, piper: PiperSpeech | None) -> None:
+        """Первый запуск: голос Piper ещё не скачан — качаем в фоне и подключаем, когда готов."""
+        voice = config.TTS_PIPER_VOICE
+        if piper is not None or not voice or self._tts is None:
+            return
+        if not piper_tts.dependencies_available():
+            logger.warning(
+                "Голос Piper недоступен: не установлены пакеты sherpa-onnx и espeakng-loader "
+                "(pip install -r requirements.txt)."
+            )
+            return
+        if piper_tts.is_installed(voice):
+            return  # файлы есть, но не загрузились: причина уже в журнале
+        piper_tts.install_in_background(voice, config.EDGE_TTS_SAMPLE_RATE, on_ready=self._tts.attach_piper)
 
     def ensure_tts_initialized(self) -> None:
         if not self._tts_ready.is_set():

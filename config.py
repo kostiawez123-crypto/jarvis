@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 # Корневая директория проекта (строится динамически относительно config.py)
@@ -46,7 +47,15 @@ TTS_INTER_SENTENCE_PAUSE_SEC: float = 0.12
 # Кэш озвученных коротких фраз: звучат мгновенно и без интернета. None — кэш выключен
 TTS_CACHE_DIR: Path | None = BASE_DIR / "tts_cache"
 TTS_CACHE_MAX_FILES: int = 300
-# Запасной голос без интернета (встроенный синтез Windows), когда edge-tts не отвечает
+# Основной голос: нейросеть Piper прямо на компьютере, без ключей и интернета (piper_tts.py).
+# При первом запуске голос (около 65 МБ) сам скачивается в TTS_VOICES_DIR.
+# Русские голоса: ru_RU-ruslan-medium (мужской; набор записей разрешён только для
+# некоммерческого использования), ru_RU-dmitri-medium и ru_RU-denis-medium (мужские,
+# CC0 — можно где угодно), ru_RU-irina-medium (женский). Пустая строка — Piper выключен,
+# тогда говорит edge-tts, а при сбое — голос Windows.
+TTS_PIPER_VOICE: str = "ru_RU-ruslan-medium"
+TTS_VOICES_DIR: Path = Path(os.environ.get("LOCALAPPDATA") or BASE_DIR) / "Jarvis" / "voices"
+# Запасной голос без интернета (встроенный синтез Windows), если остальные не сработали
 TTS_LOCAL_FALLBACK: bool = True
 TTS_LOCAL_VOICE: str = "Pavel"  # часть имени голоса Windows: "Pavel" (мужской) или "Irina"
 # Если edge-tts не прислал звук за это время, фраза сразу озвучивается запасным голосом

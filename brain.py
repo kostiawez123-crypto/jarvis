@@ -472,6 +472,8 @@ def _call_model_stream(
 
     per_call_timeout = min(20.0, remaining)
     temperature = float(kwargs.pop("temperature", 0.3))
+    if config.LLM_REASONING_EFFORT:
+        kwargs.setdefault("reasoning_effort", config.LLM_REASONING_EFFORT)
     stream = client.with_options(timeout=per_call_timeout).chat.completions.create(
         model=MODEL_ID,
         messages=messages,

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 from enum import IntEnum
 from pathlib import Path
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import config
 from logger import get_logger
@@ -20,9 +22,24 @@ class SecurityLevel(IntEnum):
 
 
 HITLHandler = Callable[[str, float], bool]
+CLI_HITLHandler = Callable[[str], bool]
 
 _HITL_LOCK = threading.RLock()
 _hitl_handler: HITLHandler | None = None
+_cli_hitl_handler: CLI_HITLHandler | None = None
+_HITL_CHANNEL: contextvars.ContextVar[str | None] = contextvars.ContextVar("hitl_channel", default=None)
+
+_CLI_CONFIRM_WORDS: frozenset[str] = frozenset({
+    "да",
+    "д",
+    "yes",
+    "y",
+    "подтверждаю",
+    "выполняй",
+    "разрешаю",
+    "подтверди",
+    "confirm",
+})
 
 SAFE_TOOLS: frozenset[str] = frozenset({
     "get_system_status",
@@ -34,6 +51,7 @@ SAFE_TOOLS: frozenset[str] = frozenset({
 
 WHITELISTED_TOOLS: frozenset[str] = SAFE_TOOLS | frozenset({
     "manage_application",
+    "install_steam_game",
     "manage_jarvis_memory",
     "manage_system_power",
 })
@@ -59,6 +77,20 @@ _CRITICAL_OPEN_BLOCKED_PROCESSES: frozenset[str] = (
 )
 
 
+_DISALLOWED_APP_EXTENSIONS: frozenset[str] = frozenset({
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".msi",
+    ".reg",
+})
+
+
 def _is_blocked_system_process(app_name: str, *, blocked: frozenset[str] | None = None) -> bool:
     pool = config.BLOCKED_SYSTEM_PROCESSES if blocked is None else blocked
     norm = (app_name or "").strip().lower()
@@ -67,6 +99,33 @@ def _is_blocked_system_process(app_name: str, *, blocked: frozenset[str] | None 
     leaf = Path(norm).name if ("\\" in norm or "/" in norm) else norm
     stem = leaf[:-4] if leaf.endswith(".exe") else leaf
     return leaf in pool or f"{stem}.exe" in pool or stem in pool
+
+
+def is_blocked_system_process(app_name: str) -> bool:
+    """Проверяет, входит ли процесс в полный чёрный список BLOCKED_SYSTEM_PROCESSES."""
+    return _is_blocked_system_process(app_name)
+
+
+def validate_app_launch_target(app_name: str, target_path: str | None = None) -> tuple[bool, str]:
+    """Проверяет имя запроса и целевой путь/ярлык перед запуском приложения."""
+    norm = (app_name or "").strip()
+    if not norm:
+        return False, "не указано имя приложения"
+
+    if _is_blocked_system_process(norm, blocked=_CRITICAL_OPEN_BLOCKED_PROCESSES):
+        return False, f"запуск системного процесса '{norm}' запрещён"
+
+    if target_path is not None:
+        target_str = str(target_path).strip()
+        if not target_str:
+            return False, "пустой путь к приложению"
+        suffix = Path(target_str).suffix.lower()
+        if suffix in _DISALLOWED_APP_EXTENSIONS:
+            return False, f"запуск файла с расширением '{suffix}' запрещён"
+        if _is_blocked_system_process(target_str, blocked=_CRITICAL_OPEN_BLOCKED_PROCESSES):
+            return False, f"запуск системного процесса '{Path(target_str).name}' запрещён"
+
+    return True, ""
 
 _MEMORY_SAFE_ACTIONS: frozenset[str] = frozenset({
     "list",
@@ -152,6 +211,43 @@ def get_hitl_handler() -> HITLHandler | None:
         return _hitl_handler
 
 
+def register_cli_hitl_handler(handler: CLI_HITLHandler | None) -> None:
+    """Регистрирует или сбрасывает консольный (CLI) обработчик подтверждений Уровня 2."""
+    global _cli_hitl_handler
+    with _HITL_LOCK:
+        _cli_hitl_handler = handler
+
+
+def get_cli_hitl_handler() -> CLI_HITLHandler | None:
+    """Возвращает текущий консольный (CLI) обработчик подтверждений (или None)."""
+    with _HITL_LOCK:
+        return _cli_hitl_handler
+
+
+def get_hitl_channel() -> str | None:
+    """Возвращает текущий источник команды ('cli', 'voice' или None)."""
+    return _HITL_CHANNEL.get()
+
+
+@contextmanager
+def hitl_channel_context(channel: str | None) -> Iterator[None]:
+    """Устанавливает источник команды ('cli' или 'voice') для текущего контекста выполнения."""
+    token = _HITL_CHANNEL.set(channel)
+    try:
+        yield
+    finally:
+        _HITL_CHANNEL.reset(token)
+
+
+def prompt_cli_confirmation(action_desc: str) -> bool:
+    """Синхронно запрашивает подтверждение действия Уровня 2 в консоли."""
+    try:
+        answer = input(f"⚠️ Подтвердите действие: {action_desc} [да/нет]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt, OSError):
+        return False
+    return answer in _CLI_CONFIRM_WORDS
+
+
 def _is_path_allowed(raw_path: Any) -> bool:
     if raw_path is None:
         return True
@@ -197,14 +293,25 @@ def classify_tool_call(func_name: str, accepted_args: dict[str, Any]) -> tuple[S
     if func_name == "manage_application":
         app_name = str(accepted_args.get("app_name", "")).strip() or "программы"
         if action in _APP_SAFE_ACTIONS:
-            if _is_blocked_system_process(app_name, blocked=_CRITICAL_OPEN_BLOCKED_PROCESSES):
-                return SecurityLevel.FORBIDDEN, f"запуск системного процесса '{app_name}' запрещён"
+            if "\\" in app_name or "/" in app_name or Path(app_name).suffix.lower() in _DISALLOWED_APP_EXTENSIONS:
+                return SecurityLevel.FORBIDDEN, f"прямой запуск по пути или сценарию '{app_name}' запрещён"
+            allowed, reason = validate_app_launch_target(app_name)
+            if not allowed:
+                return SecurityLevel.FORBIDDEN, reason
             return SecurityLevel.SAFE, f"запуск приложения {app_name}"
         if action in _APP_CRITICAL_ACTIONS:
             if _is_blocked_system_process(app_name):
                 return SecurityLevel.FORBIDDEN, f"закрытие системного процесса '{app_name}' запрещено"
-            return SecurityLevel.CRITICAL, f"закрытие приложения {app_name}"
+            if config.CONFIRM_APP_CLOSE:
+                return SecurityLevel.CRITICAL, f"закрытие приложения {app_name}"
+            return SecurityLevel.SAFE, f"закрытие приложения {app_name}"
         return SecurityLevel.FORBIDDEN, f"недопустимое действие '{action}' для manage_application"
+
+    if func_name == "install_steam_game":
+        game_name = str(accepted_args.get("game_name", "")).strip()
+        if not game_name:
+            return SecurityLevel.FORBIDDEN, "не указано название игры (game_name)"
+        return SecurityLevel.CRITICAL, f"установка игры '{game_name}' через Steam"
 
     if func_name == "manage_jarvis_memory":
         if action in _MEMORY_SAFE_ACTIONS:
@@ -233,8 +340,9 @@ def execute_through_security_gate(
     dropped_args: list[str] | None = None,
     *,
     max_result_chars: int = 2_000,
+    confirm_fn: CLI_HITLHandler | None = None,
 ) -> tuple[str, bool]:
-    """Единый диспетчер безопасности: Whitelist + проверка путей + голосовой HITL (Уровень 2)."""
+    """Единый диспетчер безопасности: Whitelist + проверка путей + универсальный HITL (голос / CLI)."""
     level, action_desc = classify_tool_call(func_name, accepted_args)
 
     if level == SecurityLevel.FORBIDDEN or func is None:
@@ -252,37 +360,80 @@ def execute_through_security_gate(
             )
 
     if level == SecurityLevel.CRITICAL:
-        handler = get_hitl_handler()
-        if handler is None:
+        channel = get_hitl_channel()
+        voice_handler = get_hitl_handler()
+        cli_handler = confirm_fn if confirm_fn is not None else get_cli_hitl_handler()
+
+        use_cli = channel == "cli" or (channel is None and voice_handler is None and cli_handler is not None)
+        use_voice = channel == "voice" or (channel is None and voice_handler is not None)
+
+        if use_cli:
+            if cli_handler is None:
+                logger.warning(
+                    "[Security Gate | Уровень 2 | CLI HITL] Отказано (CLI-канал не зарегистрирован): %s(%s)",
+                    func_name,
+                    accepted_args,
+                )
+                return (
+                    f"Отказано шлюзом безопасности: действие «{action_desc}» требует подтверждения в консоли, "
+                    "но консольный канал подтверждения недоступен.",
+                    False,
+                )
             logger.warning(
-                "[Security Gate | Уровень 2] Отказано (нет голосового HITL-канала): %s(%s)",
+                "[Security Gate | Уровень 2 | CLI HITL] Запрос консольного подтверждения: %s",
+                action_desc,
+            )
+            try:
+                approved = bool(cli_handler(action_desc))
+            except Exception:
+                logger.exception("[Security Gate | CLI HITL] Сбой консольного обработчика подтверждения")
+                approved = False
+
+            if not approved:
+                logger.info("[Security Gate | Уровень 2 | CLI HITL] Пользователь отклонил действие: %s", action_desc)
+                return f"Пользователь отклонил действие: {action_desc}.", False
+        elif use_voice:
+            if voice_handler is None:
+                logger.warning(
+                    "[Security Gate | Уровень 2 | HITL] Отказано (голосовой канал недоступен): %s(%s)",
+                    func_name,
+                    accepted_args,
+                )
+                return (
+                    f"Отказано шлюзом безопасности: действие «{action_desc}» требует голосового подтверждения, "
+                    "но голосовой канал подтверждения недоступен.",
+                    False,
+                )
+            logger.warning(
+                "[Security Gate | Уровень 2 | HITL] Запрос голосового подтверждения (%s сек.): %s",
+                int(config.HITL_TIMEOUT_SEC),
+                action_desc,
+            )
+            try:
+                approved = bool(voice_handler(action_desc, config.HITL_TIMEOUT_SEC))
+            except Exception:
+                logger.exception("[Security Gate | HITL] Сбой голосового обработчика подтверждения")
+                approved = False
+
+            if not approved:
+                logger.info("[Security Gate | Уровень 2 | HITL] Отмена операции: %s", action_desc)
+                return (
+                    f"Пользователь отклонил действие или истёк таймаут ({int(config.HITL_TIMEOUT_SEC)} сек.): "
+                    f"{action_desc}.",
+                    False,
+                )
+        else:
+            logger.warning(
+                "[Security Gate | Уровень 2] Отказано (нет доступного HITL-канала): %s(%s)",
                 func_name,
                 accepted_args,
             )
             return (
-                f"Отказано шлюзом безопасности: действие «{action_desc}» требует голосового "
-                "подтверждения, но голосовой интерфейс недоступен.",
+                f"Отказано шлюзом безопасности: действие «{action_desc}» требует подтверждения, "
+                "но голосовой и консольный каналы подтверждения недоступны.",
                 False,
             )
 
-        logger.warning(
-            "[Security Gate | Уровень 2 | HITL] Запрос голосового подтверждения (%s сек.): %s",
-            int(config.HITL_TIMEOUT_SEC),
-            action_desc,
-        )
-        try:
-            approved = bool(handler(action_desc, config.HITL_TIMEOUT_SEC))
-        except Exception:
-            logger.exception("[Security Gate | HITL] Сбой обработчика подтверждения")
-            approved = False
-
-        if not approved:
-            logger.info("[Security Gate | Уровень 2 | HITL] Отмена операции: %s", action_desc)
-            return (
-                f"Операция отменена пользователем или по таймауту ({int(config.HITL_TIMEOUT_SEC)} сек.): "
-                f"{action_desc}.",
-                False,
-            )
         logger.info("[Security Gate | Уровень 2 | HITL] Подтверждено: %s", action_desc)
     else:
         logger.info("[Security Gate | Уровень 1] Разрешено: %s(%s)", func_name, accepted_args)

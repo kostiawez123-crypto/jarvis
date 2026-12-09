@@ -20,7 +20,7 @@ from openai import APIConnectionError, APITimeoutError, BadRequestError, RateLim
 import config
 from brain import EXIT_COMMANDS, get_ai_client
 from logger import get_logger, redact_secrets
-from security import register_hitl_handler
+from security import hitl_channel_context, register_hitl_handler
 from speech_phrases import (
     CANCELLED_PHRASE,
     ERROR_REPLY_PREFIXES,
@@ -695,10 +695,11 @@ class VoiceLoop:
 
     def _execute_assistant_command(self, command: str, on_token: Callable[[str], None] | None = None) -> str:
         try:
-            fn = self.assistant.handle_command
-            if on_token is not None and "on_token" in inspect.signature(fn).parameters:
-                return fn(command, on_token=on_token)
-            return fn(command)
+            with hitl_channel_context("voice"):
+                fn = self.assistant.handle_command
+                if on_token is not None and "on_token" in inspect.signature(fn).parameters:
+                    return fn(command, on_token=on_token)
+                return fn(command)
         except Exception as exc:
             safe_err = redact_secrets(str(exc))
             print(f"[Техническая ошибка голосового вызова | {type(exc).__name__}] {safe_err}", flush=True)

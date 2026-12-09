@@ -107,6 +107,7 @@ VOICE_AUDIO_QUEUE_MAXSIZE: int = 256
 
 # Настройки шлюза безопасности (Security Gate) и голосового HITL
 ALLOWED_DIRECTORIES: tuple[Path, ...] = (BASE_DIR,)
+CONFIRM_APP_CLOSE: bool = False
 HITL_TIMEOUT_SEC: float = 8.0
 HITL_CONFIRM_WORDS: tuple[str, ...] = (
     "да",

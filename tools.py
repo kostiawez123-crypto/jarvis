@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import difflib
 import glob
 import json
 import os
@@ -10,7 +11,9 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 import winreg
 import winsound
@@ -32,6 +35,7 @@ except ImportError:
 
 import config
 from logger import get_logger
+from security import is_blocked_system_process, validate_app_launch_target
 
 logger = get_logger(__name__)
 
@@ -461,102 +465,282 @@ def _launch_target(target_path: str, display_name: str, extra_args: tuple[str, .
     return f"Успешно: приложение '{display_name}' запущено."
 
 
-def _find_shortcut_in_start_menu(norm_app: str) -> str | None:
-    compact = norm_app.replace(" ", "")
-    roots = (
-        Path(_ROAMING_APPDATA) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-    )
-    best_score = 99
-    best_path: Path | None = None
+_SHORTCUT_BLACKLIST: tuple[str, ...] = (
+    "удалить",
+    "деинсталлировать",
+    "uninstall",
+    "setup",
+    "delete",
+)
+_APP_INDEX_LOCK = threading.RLock()
+_APP_INDEX: dict[str, str] | None = None
 
-    for root in roots:
-        if not root.is_dir():
+
+_STEAM_VDF_PATH_RE = re.compile(r'"path"\s+"([^"]+)"', re.IGNORECASE)
+_STEAM_ACF_APPID_RE = re.compile(r'"appid"\s+"(\d+)"', re.IGNORECASE)
+_STEAM_ACF_NAME_RE = re.compile(r'"name"\s+"([^"]+)"', re.IGNORECASE)
+
+
+def _get_steam_root_dir() -> Path | None:
+    """Находит корневую папку Steam через реестр Windows или стандартные пути."""
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for subkey in (r"Software\Valve\Steam", r"Software\WOW6432Node\Valve\Steam"):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    val, _ = winreg.QueryValueEx(key, "SteamPath")
+                    if val:
+                        candidate = Path(str(val))
+                        if candidate.is_dir():
+                            return candidate
+            except OSError:
+                continue
+
+    for fallback in (Path(r"C:\Program Files (x86)\Steam"), Path(r"D:\Steam")):
+        if fallback.is_dir():
+            return fallback
+    return None
+
+
+def _index_steam_games(index: dict[str, str]) -> None:
+    """Добавляет в индекс установленные игры Steam из libraryfolders.vdf и appmanifest_*.acf."""
+    try:
+        steam_root = _get_steam_root_dir()
+        if steam_root is None:
+            return
+
+        library_roots: list[Path] = [steam_root]
+        vdf_path = steam_root / "steamapps" / "libraryfolders.vdf"
+        if vdf_path.is_file():
+            try:
+                vdf_text = vdf_path.read_text(encoding="utf-8", errors="ignore")
+                for raw_path in _STEAM_VDF_PATH_RE.findall(vdf_text):
+                    lib_path = Path(raw_path.replace("\\\\", "\\"))
+                    if lib_path.is_dir() and lib_path not in library_roots:
+                        library_roots.append(lib_path)
+            except OSError:
+                pass
+
+        for lib_root in library_roots:
+            steamapps_dir = lib_root / "steamapps"
+            if not steamapps_dir.is_dir():
+                continue
+            try:
+                for acf in steamapps_dir.glob("appmanifest_*.acf"):
+                    if not acf.is_file():
+                        continue
+                    try:
+                        text = acf.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    appid_match = _STEAM_ACF_APPID_RE.search(text)
+                    name_match = _STEAM_ACF_NAME_RE.search(text)
+                    if not appid_match or not name_match:
+                        continue
+                    appid = appid_match.group(1).strip()
+                    game_name = name_match.group(1).strip().lower()
+                    if game_name and appid:
+                        index.setdefault(game_name, f"steam://rungameid/{appid}")
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+
+def build_app_index() -> dict[str, str]:
+    """Сканирует меню «Пуск», Рабочий стол и библиотеки Steam, строя индекс {имя: путь/URI}."""
+    folders: list[Path] = [
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs",
+    ]
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        folders.append(
+            Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        )
+
+    home = Path.home()
+    folders.extend([
+        home / "Desktop",
+        home / "OneDrive" / "Desktop",
+    ])
+
+    index: dict[str, str] = {}
+    for folder in folders:
+        if not folder.exists() or not folder.is_dir():
             continue
         try:
-            for lnk in root.rglob("*.lnk"):
-                stem = lnk.stem.lower()
-                if "uninstall" in stem or "удалить" in stem or "деинсталл" in stem:
+            for file in folder.rglob("*"):
+                if not file.is_file():
                     continue
-                stem_compact = stem.replace(" ", "")
-                if stem == norm_app or stem_compact == compact:
-                    return str(lnk)
-                if stem.startswith(norm_app) or stem_compact.startswith(compact):
-                    score = 1
-                elif norm_app in stem or compact in stem_compact:
-                    score = 2
-                else:
+                suffix = file.suffix.lower()
+                if suffix not in (".lnk", ".url"):
                     continue
-                if score < best_score:
-                    best_score = score
-                    best_path = lnk
+                name = file.stem.strip().lower()
+                if not name or any(bad in name for bad in _SHORTCUT_BLACKLIST):
+                    continue
+                existing = index.get(name)
+                if existing is not None and existing.lower().endswith(".lnk") and suffix == ".url":
+                    continue
+                index[name] = str(file)
         except OSError:
             continue
 
-    return str(best_path) if best_path is not None else None
+    _index_steam_games(index)
+    return index
+
+
+def _get_app_index(*, force_refresh: bool = False) -> dict[str, str]:
+    global _APP_INDEX
+    with _APP_INDEX_LOCK:
+        if _APP_INDEX is None or force_refresh:
+            _APP_INDEX = build_app_index()
+        return _APP_INDEX
+
+
+def _search_app_index(query: str, index: dict[str, str]) -> tuple[str, str] | None:
+    """Трёхступенчатый поиск: точное совпадение -> подстрока -> difflib fuzzy."""
+    exact = index.get(query)
+    if exact:
+        return query, exact
+
+    for key, path in index.items():
+        if query in key:
+            return key, path
+
+    matches = difflib.get_close_matches(query, index.keys(), n=1, cutoff=0.6)
+    if matches:
+        matched_key = matches[0]
+        return matched_key, index[matched_key]
+
+    return None
+
+
+def open_app(app_name: str) -> str:
+    """Динамически ищет и запускает приложение по индексу меню «Пуск» с проверкой безопасности."""
+    global _APP_INDEX
+    display_name = (app_name or "").strip()
+    query = display_name.lower()
+    if not query:
+        return "Ошибка: не указано имя приложения (app_name)."
+
+    allowed, reason = validate_app_launch_target(query)
+    if not allowed:
+        return f"Отказано: {reason}."
+
+    queries_to_try: list[str] = [query]
+    if query in _APP_SPECS:
+        canon, _ = _APP_SPECS[query]
+        if canon not in queries_to_try:
+            queries_to_try.append(canon)
+
+    index = _get_app_index()
+    found: tuple[str, str] | None = None
+    for q in queries_to_try:
+        found = _search_app_index(q, index)
+        if found is not None:
+            break
+
+    # Fallback: пересобираем индекс один раз, если программа установлена после старта ассистента
+    if found is None:
+        index = _get_app_index(force_refresh=True)
+        for q in queries_to_try:
+            found = _search_app_index(q, index)
+            if found is not None:
+                break
+
+    if found is not None:
+        matched_name, found_path = found
+        allowed, reason = validate_app_launch_target(query, found_path)
+        if not allowed:
+            return f"Отказано: {reason}."
+        try:
+            os.startfile(found_path)
+            return f"Успешно: приложение '{matched_name}' запущено."
+        except OSError as exc:
+            return f"Ошибка при запуске приложения '{matched_name}': {exc}"
+
+    # Резерв для системных утилит и URI без .lnk в меню «Пуск» (например, settings, notepad, calc)
+    if query in _APP_SPECS:
+        canon, _ = _APP_SPECS[query]
+        target = _CANONICAL_APP_RESOLVERS[canon]()
+        APPS_OPEN_MAP[query] = target
+        if target in URI_TARGETS:
+            return _launch_target(target, display_name)
+        if target and os.path.isfile(target):
+            if canon == "discord" and Path(target).name.lower() == "update.exe":
+                return _launch_target(target, display_name, extra_args=("--processStart", "Discord.exe"))
+            return _launch_target(target, display_name)
+
+    return f"Программа '{display_name}' не найдена."
 
 
 def _open_app(norm_app: str, display_name: str) -> str:
-    if norm_app not in APPS_OPEN_MAP:
-        supported_list = ", ".join(SUPPORTED_APPS)
-        return (
-            f"Отказано: приложение '{display_name}' отсутствует в списке поддерживаемых программ. "
-            f"Доступные приложения: {supported_list}."
-        )
-
-    canon, _ = _APP_SPECS[norm_app]
-    target = _CANONICAL_APP_RESOLVERS[canon]()
-    APPS_OPEN_MAP[norm_app] = target
-
-    if target in URI_TARGETS:
-        return _launch_target(target, display_name)
-
-    if target and os.path.isfile(target):
-        # Для Discord Update.exe требуются аргументы --processStart Discord.exe
-        if canon == "discord" and Path(target).name.lower() == "update.exe":
-            return _launch_target(target, display_name, extra_args=("--processStart", "Discord.exe"))
-        return _launch_target(target, display_name)
-
-    shortcut = _find_shortcut_in_start_menu(canon) or _find_shortcut_in_start_menu(norm_app)
-    if shortcut and os.path.isfile(shortcut):
-        return _launch_target(shortcut, display_name)
-
-    return f"Ошибка: приложение '{display_name}' поддерживается, но не установлено на этом компьютере."
+    return open_app(display_name or norm_app)
 
 
 def _close_app(norm_app: str, display_name: str) -> str:
-    if norm_app not in PROCESS_CLOSE_MAP:
-        supported_list = ", ".join(SUPPORTED_APPS)
-        return (
-            f"Отказано: приложение '{display_name}' отсутствует в списке поддерживаемых программ. "
-            f"Доступные приложения: {supported_list}."
-        )
+    if is_blocked_system_process(norm_app):
+        return f"Отказано: системный процесс '{display_name}' защищён от закрытия."
 
-    mapped = PROCESS_CLOSE_MAP[norm_app]
-    if mapped.lower() in PROTECTED_PROCESSES:
-        return f"Отказано: системный процесс '{mapped}' защищён от закрытия."
-
-    exact_targets: set[str] = {mapped.lower()}
-    if norm_app in ("calculator", "calc", "калькулятор"):
-        exact_targets.add("calc.exe")
-    if norm_app in ("claude", "клод"):
-        exact_targets.add("claude-desktop.exe")
+    query = norm_app[:-4] if norm_app.endswith(".exe") else norm_app
+    queries_to_try: list[str] = [query]
+    if norm_app in PROCESS_CLOSE_MAP:
+        mapped = PROCESS_CLOSE_MAP[norm_app].lower()
+        mapped_stem = mapped[:-4] if mapped.endswith(".exe") else mapped
+        if mapped_stem not in queries_to_try:
+            queries_to_try.append(mapped_stem)
 
     current_pid = os.getpid()
-    targets_to_close: list[psutil.Process] = []
+    win_dir_norm = os.path.normcase(os.path.abspath(_WIN_DIR))
+    stem_to_procs: dict[str, list[tuple[str, psutil.Process]]] = {}
 
-    for proc in psutil.process_iter(["name"]):
+    for proc in psutil.process_iter(["pid", "name", "exe"]):
         try:
-            proc_name = (proc.info.get("name") or "").lower()
-            if not proc_name or proc.pid == current_pid or proc_name in PROTECTED_PROCESSES:
+            pid = proc.info.get("pid")
+            raw_name = (proc.info.get("name") or "").strip()
+            if not raw_name or pid == current_pid:
                 continue
-            if proc_name in exact_targets:
-                targets_to_close.append(proc)
+            exe_path = (proc.info.get("exe") or "").strip()
+            if exe_path:
+                exe_norm = os.path.normcase(os.path.abspath(exe_path))
+                if exe_norm == win_dir_norm or exe_norm.startswith(win_dir_norm + os.sep):
+                    continue
+            proc_name = raw_name.lower()
+            stem = proc_name[:-4] if proc_name.endswith(".exe") else proc_name
+            if not stem:
+                continue
+            stem_to_procs.setdefault(stem, []).append((raw_name, proc))
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
 
-    if not targets_to_close:
+    matched_stem: str | None = None
+    available_stems = list(stem_to_procs.keys())
+    for q in queries_to_try:
+        if q in stem_to_procs:
+            matched_stem = q
+            break
+        sub = next((s for s in available_stems if q in s), None)
+        if sub is not None:
+            matched_stem = sub
+            break
+        fuzzy = difflib.get_close_matches(q, available_stems, n=1, cutoff=0.78)
+        if fuzzy:
+            matched_stem = fuzzy[0]
+            break
+
+    if matched_stem is None:
         return f"Информация: приложение '{display_name}' сейчас не запущено."
+
+    matched_entries = stem_to_procs[matched_stem]
+    for raw_name, _ in matched_entries:
+        if is_blocked_system_process(raw_name):
+            return f"Отказано: системный процесс '{raw_name}' защищён от закрытия."
+
+    targets_to_close = [proc for _, proc in matched_entries]
+    proc_display = matched_entries[0][0]
 
     for proc in targets_to_close:
         try:
@@ -572,7 +756,7 @@ def _close_app(norm_app: str, display_name: str) -> str:
         except psutil.Error:
             pass
 
-    return f"Успешно: закрыто процессов '{display_name}': {len(targets_to_close)}."
+    return f"Успешно: закрыто процессов '{proc_display}' ({len(targets_to_close)} шт.)."
 
 
 def manage_application(action: str, app_name: str) -> str:
@@ -1216,8 +1400,70 @@ def manage_jarvis_memory(action: str, fact: str = "") -> str:
         return f"Ошибка при работе с памятью Джарвиса: {exc}"
 
 
+def install_steam_game(game_name: str) -> str:
+    """Ищет игру в каталоге Steam и открывает окно её установки через steam://install/<appid>."""
+    clean_name = (game_name or "").strip()
+    if not clean_name:
+        return "Ошибка: не указано название игры (game_name)."
+
+    query = clean_name.lower()
+    index = _get_app_index()
+    steam_installed = {
+        k: v for k, v in index.items() if str(v).lower().startswith("steam://rungameid/")
+    }
+    if steam_installed:
+        installed_match = _search_app_index(query, steam_installed)
+        if installed_match is not None:
+            installed_name, _ = installed_match
+            if query == installed_name or query in installed_name or difflib.SequenceMatcher(None, query, installed_name).ratio() >= 0.75:
+                return f"Игра '{installed_name}' уже установлена на этом компьютере."
+
+    encoded_name = urllib.parse.quote(clean_name)
+    url = f"https://store.steampowered.com/api/storesearch/?term={encoded_name}&l=english&cc=US"
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "JarvisAssistant/1.0"})
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        return f"Ошибка при поиске игры '{clean_name}' в Steam Store: {exc}"
+
+    items = [
+        item for item in payload.get("items", [])
+        if isinstance(item, dict) and item.get("name") and str(item.get("id", "")).isdigit()
+    ]
+    if not items:
+        return f"Игра '{clean_name}' не найдена в магазине Steam."
+
+    chosen: dict[str, Any] | None = None
+    for item in items:
+        if str(item["name"]).strip().lower() == query:
+            chosen = item
+            break
+
+    if chosen is None:
+        names_map = {str(item["name"]).strip().lower(): item for item in items}
+        fuzzy = difflib.get_close_matches(query, list(names_map.keys()), n=1, cutoff=0.6)
+        if fuzzy:
+            chosen = names_map[fuzzy[0]]
+
+    if chosen is None:
+        chosen = items[0]
+
+    found_title = str(chosen["name"]).strip()
+    appid = str(chosen["id"]).strip()
+
+    try:
+        os.startfile(f"steam://install/{appid}")
+    except OSError as exc:
+        return f"Ошибка при открытии установки '{found_title}' (appid {appid}) в Steam: {exc}"
+
+    return f"Успешно: открыто окно установки игры '{found_title}' (AppID: {appid}) в клиенте Steam."
+
+
 TOOLS_MAP: dict[str, Callable[..., str]] = {
     "manage_application": manage_application,
+    "install_steam_game": install_steam_game,
     "control_system_volume": control_system_volume,
     "manage_system_power": manage_system_power,
     "search_or_open_web": search_or_open_web,

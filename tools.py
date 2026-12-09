@@ -36,6 +36,7 @@ except ImportError:
 import config
 from logger import get_logger
 from security import is_blocked_system_process, validate_app_launch_target
+from vision import look
 
 logger = get_logger(__name__)
 
@@ -1471,4 +1472,5 @@ TOOLS_MAP: dict[str, Callable[..., str]] = {
     "set_timer": set_timer,
     "get_system_status": get_system_status,
     "manage_jarvis_memory": manage_jarvis_memory,
+    "look_at_screen_or_camera": look,
 }

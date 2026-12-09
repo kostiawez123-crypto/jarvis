@@ -47,6 +47,7 @@ SAFE_TOOLS: frozenset[str] = frozenset({
     "get_weather",
     "set_timer",
     "control_system_volume",
+    "look_at_screen_or_camera",
 })
 
 WHITELISTED_TOOLS: frozenset[str] = SAFE_TOOLS | frozenset({

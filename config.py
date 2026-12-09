@@ -89,6 +89,14 @@ STT_MODEL_ID: str = "whisper-large-v3-turbo"
 # Сколько модель «думает» перед ответом: "low" заметно уменьшает задержку до первого слова
 LLM_REASONING_EFFORT: str | None = "low"
 
+# Зрение (vision.py): снимок экрана или кадр с веб-камеры смотрит модель Groq, понимающая
+# картинки (основная модель понимает только текст). Снимки на диск не сохраняются.
+VISION_MODEL_ID: str = "qwen/qwen3.8-27b"
+VISION_MAX_IMAGE_SIDE: int = 1920  # снимок уменьшается до этого размера по длинной стороне
+VISION_JPEG_QUALITY: int = 80
+VISION_MAX_ANSWER_TOKENS: int = 500
+VISION_CAMERA_INDEX: int = 0  # 0 — встроенная камера ноутбука
+
 # Погода: Open-Meteo (без API-ключа). Город по умолчанию — Чадыр-Лунга (Молдова)
 OPEN_METEO_FORECAST_URL: str = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_GEOCODING_URL: str = "https://geocoding-api.open-meteo.com/v1/search"

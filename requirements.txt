@@ -20,3 +20,6 @@ miniaudio>=1.59
 # Основной голос без интернета (piper_tts.py): нейросеть Piper и перевод текста в фонемы
 sherpa-onnx>=2.0.3
 espeakng-loader>=0.2.4
+# Зрение (vision.py): снимок экрана и кадр с веб-камеры
+mss>=10.0
+opencv-python>=4.10

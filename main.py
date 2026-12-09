@@ -379,7 +379,7 @@ def _acquire_single_instance() -> bool:
     if not handle:
         logger.warning("CreateMutexW вернул NULL (код %d) — продолжаю без защиты.", last_error)
         return True
-    _single_instance_handle = handle  # держим ссылку до конца жизни процесса
+    _single_instance_handle = handle
     return last_error != _ERROR_ALREADY_EXISTS
 
 

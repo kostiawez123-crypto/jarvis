@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 # Корневая директория проекта (строится динамически относительно config.py)
@@ -43,13 +44,39 @@ EDGE_TTS_SAMPLE_RATE: int = 24_000
 TTS_SYNTH_CONCURRENCY: int = 2
 # Пауза между предложениями внутри одного ответа, сек
 TTS_INTER_SENTENCE_PAUSE_SEC: float = 0.12
+# Кэш озвученных коротких фраз: звучат мгновенно и без интернета. None — кэш выключен
+TTS_CACHE_DIR: Path | None = BASE_DIR / "tts_cache"
+TTS_CACHE_MAX_FILES: int = 300
+# Основной голос: нейросеть Piper прямо на компьютере, без ключей и интернета (piper_tts.py).
+# При первом запуске голос (около 65 МБ) сам скачивается в TTS_VOICES_DIR.
+# Русские голоса: ru_RU-ruslan-medium (мужской; набор записей разрешён только для
+# некоммерческого использования), ru_RU-dmitri-medium и ru_RU-denis-medium (мужские,
+# CC0 — можно где угодно), ru_RU-irina-medium (женский). Пустая строка — Piper выключен,
+# тогда говорит edge-tts, а при сбое — голос Windows.
+TTS_PIPER_VOICE: str = "ru_RU-ruslan-medium"
+TTS_VOICES_DIR: Path = Path(os.environ.get("LOCALAPPDATA") or BASE_DIR) / "Jarvis" / "voices"
+# Запасной голос без интернета (встроенный синтез Windows), если остальные не сработали
+TTS_LOCAL_FALLBACK: bool = True
+TTS_LOCAL_VOICE: str = "Pavel"  # часть имени голоса Windows: "Pavel" (мужской) или "Irina"
+# Если edge-tts не прислал звук за это время, фраза сразу озвучивается запасным голосом
+EDGE_TTS_FIRST_AUDIO_TIMEOUT_SEC: float = 3.0
+# После сбоя edge-tts не трогаем столько секунд, затем тихо проверяем его в фоне
+EDGE_TTS_RETRY_AFTER_SEC: float = 180.0
+# Скорость и громкость, заданные голосом («говори быстрее», «тише»), хранятся здесь
+VOICE_SETTINGS_PATH: Path = BASE_DIR / "voice_settings.json"
+# Короткие звуковые сигналы: «принял команду» и тихий «тик», пока ИИ думает
+VOICE_CUES_ENABLED: bool = True
+# Через сколько секунд ожидания ответа ИИ начинать «тикать» и как часто
+VOICE_THINKING_CUE_AFTER_SEC: float = 2.0
+VOICE_THINKING_CUE_EVERY_SEC: float = 2.5
 
 # Распознавание речи (микрофон и Whisper)
 # Часть названия микрофона (например "USB"), None — микрофон Windows по умолчанию
 VOICE_INPUT_DEVICE: str | None = None
-# Подсказка Whisper: редкие слова, которые он должен узнавать. Слово «Джарвис» сюда
-# специально не входит: на шуме Whisper иногда «выдаёт» подсказку, и это будило бы ассистента.
-STT_PROMPT: str = "Чадыр-Лунга, Гагаузия, Молдова."
+# Подсказка Whisper: редкие слова, которые он должен узнавать. Без «Джарвис» в подсказке
+# Whisper слышал «Джорвис», «Джавис» и т. п. и не откликался. Если на шуме Whisper «выдаёт»
+# подсказку целиком или её кусок, voice.is_hallucination это отбрасывает.
+STT_PROMPT: str = "Джарвис, Чадыр-Лунга, Гагаузия, Молдова."
 # Сколько секунд после ответа Джарвис слушает без слова «Джарвис»
 VOICE_FOLLOWUP_SEC: float = 15.0
 # Писать в лог время распознавания, первого звука и пауз между фразами

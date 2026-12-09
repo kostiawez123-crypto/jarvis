@@ -1,6 +1,7 @@
 """Тесты текстовой части голосового режима: без микрофона, колонок и сети."""
 
 import numpy as np
+import pytest
 
 import config
 import voice
@@ -28,6 +29,11 @@ def test_strip_leading_greeting():
     assert strip_leading_greeting("Привет, сэр, какая погода?") == "какая погода"
     assert strip_leading_greeting("Ты тут?") == ""
     assert strip_leading_greeting("открой браузер") == "открой браузер"
+    assert strip_leading_greeting("Эй, говори быстрее") == "говори быстрее"
+    assert strip_leading_greeting("Ну, тише") == "тише"
+    # Приветствие убирается только целым словом
+    assert strip_leading_greeting("Нужно купить хлеб") == "Нужно купить хлеб"
+    assert strip_leading_greeting("Хайп растёт") == "Хайп растёт"
 
 
 def test_quick_replies():
@@ -43,6 +49,18 @@ def test_wake_word_with_misrecognitions():
     assert voice.extract_wake_command("Скажи, Джарвис, который час") == (True, "Скажи который час")
     assert voice.extract_wake_command("Джарвис, Джарвис, пока!") == (True, "пока")
     assert voice.extract_wake_command("мама, где чай?") == (False, "мама, где чай")
+
+
+@pytest.mark.parametrize("heard", ["Эй, Джорвис, сколько времени?", "Джавис.", "Чарвис, открой браузер", "Javis, привет"])
+def test_wake_word_more_misrecognitions(heard):
+    assert voice.extract_wake_command(heard)[0]
+
+
+def test_prompt_echo_is_dropped_but_plain_wake_word_is_kept():
+    assert voice.is_hallucination("Джарвис, Чадыр-Лунга.")
+    assert voice.is_hallucination("Гагаузия, Молдова")
+    assert not voice.is_hallucination("Джарвис.")
+    assert not voice.is_hallucination("Джарвис, какая погода в Чадыр-Лунге?")
 
 
 def test_hallucination_filter_keeps_real_commands():
@@ -105,6 +123,46 @@ def test_error_stream_is_suppressed():
 def test_split_sentences_matches_stream():
     text = "Первое предложение готово. Ок. Второе предложение тоже длинное и полное."
     assert voice_engine.split_sentences(text) == _stream(text, chunk=5)
+
+
+def test_numbered_list_is_read_without_numbers():
+    out = _stream("Вот шаги:\n1. Откройте браузер.\n2. Введите адрес сайта.\n3. Нажмите Enter.")
+    spoken = " ".join(out)
+    assert "Откройте браузер" in spoken and "Введите адрес" in spoken
+    assert "один" not in spoken and "два" not in spoken
+    assert all(len(s) > 5 for s in out)  # номер пункта не превращается в отдельную фразу
+
+
+def test_code_block_is_not_read_aloud():
+    text = "Вот пример.\n```python\nprint('привет')\nx = 1\n```\nГотово, сэр. Ещё пример:\n```\nls -la\n```"
+    out = _stream(text)
+    spoken = " ".join(out)
+    assert "print" not in spoken and "ls" not in spoken
+    assert spoken.count(voice_engine.CODE_ON_SCREEN_PHRASE) == 1
+    assert "Готово, сэр." in spoken
+
+
+def test_unclosed_code_block_is_dropped():
+    out = _stream("Смотрите.\n```\nwhile True:\n    pass")
+    assert out == ["Смотрите.", voice_engine.CODE_ON_SCREEN_PHRASE]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Билет стоит $15.", "пятнадцать долларов"),
+        ("Это 100 MDL.", "сто лей"),
+        ("Цена 3 €.", "три евро"),
+        ("Дом №5.", "номер пять"),
+        ("Ехать ~20 минут.", "около "),
+        ("Открой WhatsApp.", "Ватсап"),
+        ("Не пойду, т.к. дождь.", "так как"),
+        ("Чай → кофе.", "Чай, кофе"),
+        ("Открой google.com.", "Гугл точка ком"),
+    ],
+)
+def test_speech_cleanup(raw, expected):
+    assert expected in voice_engine.clean_for_speech(raw)
 
 
 def test_trim_silence_keeps_short_padding():

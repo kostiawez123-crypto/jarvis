@@ -276,3 +276,22 @@ def test_rate_pct_parsing():
     assert voice_engine._rate_pct("+15%") == 15
     assert voice_engine._rate_pct("-20%") == -20
     assert voice_engine._rate_pct("") == 0
+
+
+def test_duck_lowers_voice_smoothly_and_resets_after_answer(engine):
+    engine.duck(0.3)
+    assert engine.ducked
+    engine.enqueue_segment("приглушённо")
+    assert engine.wait_until_done(timeout=5)
+
+    voiced = [b for b in FakeStream.instances[0].writes if np.any(b != 0)]
+    assert float(voiced[0][0]) == pytest.approx(0.1, abs=1e-6), "приглушение плавное, без щелчка"
+    assert float(np.max(np.abs(voiced[-1]))) == pytest.approx(0.03, abs=1e-6)
+    assert not engine.ducked, "следующий ответ звучит в полную громкость"
+
+
+def test_interrupt_resets_duck(engine):
+    engine.enqueue_segment("длинная фраза")
+    engine.duck(0.3)
+    engine.interrupt()
+    assert not engine.ducked

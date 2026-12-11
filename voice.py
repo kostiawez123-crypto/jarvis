@@ -19,8 +19,10 @@ from openai import APIConnectionError, APITimeoutError, BadRequestError, RateLim
 
 import barge_in
 import config
+import events
+from health import MIC, SPEECH, health
 from brain import EXIT_COMMANDS, get_ai_client
-from logger import get_logger, redact_secrets
+from logger import get_logger
 from security import hitl_channel_context, register_hitl_handler
 from speech_phrases import (
     CANCELLED_PHRASE,
@@ -40,11 +42,12 @@ from tts_cache import PhraseCache
 from voice_engine import CODE_ON_SCREEN_PHRASE, EdgeTTSVoiceEngine, SentenceStreamBuffer
 from voice_settings import VoiceSettings, parse_voice_command
 import piper_tts
+import wake_word
 from piper_tts import PiperSpeech
 from windows_tts import WindowsSpeech
 
 if TYPE_CHECKING:
-    from main import JarvisAssistant
+    from core import JarvisCore as JarvisAssistant
 
 logger = get_logger(__name__)
 
@@ -262,6 +265,10 @@ class VoiceLoop:
         self._spoken = barge_in.SpokenMemory()
         self._speech_levels = barge_in.SpeechLevelGate()
         self._last_phrase_overlapped = False
+        self._mic_enabled = threading.Event()
+        self._mic_enabled.set()
+        self._unsubscribe_timers: Callable[[], None] | None = None
+        self._wake_detector: wake_word.WakeWordDetector | None = None
 
     def _is_output_locked(self) -> bool:
         if self._muted.is_set():
@@ -281,6 +288,7 @@ class VoiceLoop:
         self._flush_audio()
         if self._tts is None or not self._tts.has_pending:
             self._muted.clear()
+            events.activity.set_exclusive("speaking", False)
         self._active_until = time.monotonic() + FOLLOWUP_SEC
 
     def _init_tts(self) -> None:
@@ -317,9 +325,11 @@ class VoiceLoop:
                     self._voice_settings.volume_gain,
                 )
                 self._install_piper_if_missing(piper)
+                health.report(SPEECH, True, self._tts.backend_name)
             except Exception as exc:
                 self._tts = None
                 logger.warning("Синтезатор edge-tts недоступен (%s: %s).", type(exc).__name__, exc)
+                health.report(SPEECH, False, f"синтез речи не запустился: {type(exc).__name__}")
             finally:
                 self._tts_ready.set()
 
@@ -355,6 +365,7 @@ class VoiceLoop:
         if self._tts is None or self._stop.is_set() or not cleaned_sentence:
             return
         self._muted.set()
+        events.activity.set_exclusive("speaking", True)
         if cleaned_sentence.lstrip().startswith(ERROR_REPLY_PREFIXES):
             self._spoken.add(TTS_TECH_ERROR_PHRASE)
             self._tts.speak(TTS_TECH_ERROR_PHRASE)
@@ -368,6 +379,7 @@ class VoiceLoop:
         safe_text = filter_reply_for_tts(text)
         if safe_text and self._tts is not None and not self._stop.is_set():
             self._muted.set()
+            events.activity.set_exclusive("speaking", True)
             self._spoken.add(safe_text)
             self._tts.speak(safe_text)
 
@@ -431,9 +443,69 @@ class VoiceLoop:
             logger.info("Голос: скорость %s, громкость ×%.2f.", settings.rate, settings.volume_gain)
             if settings.rate != old_rate:
                 self._precache_phrases()  # готовые фразы — заново, уже с новой скоростью
-        logger.info("Джарвис > %s", reply)
+        events.bus.emit(events.REPLY, text=reply, source="voice")
         self.speak(reply)
         return reply
+
+    @property
+    def mic_enabled(self) -> bool:
+        return self._mic_enabled.is_set()
+
+    def set_mic_enabled(self, enabled: bool) -> None:
+        """Выключенный микрофон не слушает совсем (и слово «Джарвис» тоже). Речь Джарвиса не трогает."""
+        if enabled == self._mic_enabled.is_set():
+            return
+        if enabled:
+            self._flush_audio()
+            self._mic_enabled.set()
+        else:
+            self._mic_enabled.clear()
+            self._flush_audio()
+        events.activity.set_exclusive("mic", enabled)
+        logger.info("Микрофон %s.", "включён" if enabled else "выключен")
+
+    def _init_wake_word(self) -> None:
+        """Локальный детектор «Джарвис» (config.VOICE_LOCAL_WAKE_WORD). Модель при первом запуске качается в фоне."""
+        if not config.VOICE_LOCAL_WAKE_WORD:
+            return
+        if not wake_word.dependencies_available():
+            logger.warning("Локальное слово «Джарвис» выключено: не установлен пакет vosk (pip install vosk).")
+            return
+        if wake_word.is_installed():
+            self._wake_detector = wake_word.create()
+        else:
+            wake_word.install_in_background(self._attach_wake_detector)
+
+    def _attach_wake_detector(self, detector: wake_word.WakeWordDetector) -> None:
+        self._wake_detector = detector
+        logger.info("Локальное слово «Джарвис» включено: фоновая речь больше не уходит в облако.")
+
+    def _should_skip_cloud(self, audio: np.ndarray, overlapped: bool) -> bool:
+        """True — во фразе не слышно «Джарвис» и она не прозвучала сразу после ответа: в облако не шлём."""
+        detector = self._wake_detector
+        if detector is None:
+            return False
+        followup = time.monotonic() < self._active_until
+        if not wake_word.should_check_locally(followup_active=followup, overlapped=overlapped):
+            return False
+        try:
+            return not detector.heard(audio)
+        except Exception:
+            logger.exception("Сбой локального детектора «Джарвис» — отправляю фразу как раньше")
+            return False
+
+    def _on_timer_event(self, event: events.Event) -> None:
+        """Сработавший таймер или напоминание Джарвис произносит вслух (после текущей фразы)."""
+        if event.get("action") != "fired" or self._stop.is_set():
+            return
+        label = event.get("label") or ""
+        if event.get("missed"):
+            text = f"Сэр, пока я был выключен, сработало напоминание: {label}."
+        elif event.get("kind") == "reminder":
+            text = f"Сэр, напоминаю: {label}."
+        else:
+            text = f"Сэр, время вышло: {label}."
+        self.speak(text)
 
     def start(self) -> None:
         self._input_device, self._input_device_name = _select_input_device()
@@ -449,11 +521,18 @@ class VoiceLoop:
         self._stream_started_at = time.monotonic()
         register_hitl_handler(self.request_voice_confirmation)
         logger.info("Микрофон подключён: %s", self._input_device_name)
+        events.activity.set_exclusive("mic", self._mic_enabled.is_set())
+        self._unsubscribe_timers = events.bus.subscribe(events.TIMER, self._on_timer_event)
         self._thread.start()
 
     def stop(self) -> None:
         register_hitl_handler(None)
+        if self._unsubscribe_timers is not None:
+            self._unsubscribe_timers()
+            self._unsubscribe_timers = None
         self._stop.set()
+        events.activity.set_exclusive("mic", False)
+        events.activity.set_exclusive("speaking", False)
         if self._stream is not None:
             try:
                 self._stream.stop()
@@ -465,6 +544,8 @@ class VoiceLoop:
             self._tts.stop()
 
     def _on_audio(self, indata, frames, time_info, status) -> None:
+        if not self._mic_enabled.is_set():
+            return
         speaking = self._is_output_locked()
         if speaking and not config.VOICE_BARGE_IN:
             return
@@ -518,7 +599,9 @@ class VoiceLoop:
             logger.warning(
                 "От микрофона поступает нулевой сигнал. Проверьте аппаратную кнопку микрофона или доступ в Windows."
             )
+            health.report(MIC, False, "микрофон даёт нулевой сигнал: проверьте кнопку микрофона и доступ в Windows")
             return 0.0002
+        health.report(MIC, True, self._input_device_name)
 
         noise = float(np.percentile(levels, 45))
         return min(noise, MAX_NOISE_FLOOR)
@@ -708,33 +791,38 @@ class VoiceLoop:
         """Распознаёт речь; при ошибке ждёт с нарастающей паузой и возвращает None."""
         try:
             text = self._transcribe(audio)
-        except RateLimitError as exc:
+        except Exception as exc:
+            self._handle_stt_error(exc, where)
+            return None
+        health.report_ai_ok()
+        self._stt_backoff_sec = STT_ERROR_BACKOFF_START_SEC
+        return text
+
+    def _handle_stt_error(self, exc: Exception, where: str) -> None:
+        """Пишет ошибку распознавания в журнал, сообщает статус и выжидает паузу перед следующей попыткой."""
+        if isinstance(exc, BadRequestError):
+            # Groq не принял этот кусок звука — связь и ключ при этом в порядке
+            logger.warning("%s: ошибка STT (BadRequestError): %s", where, _format_stt_error(exc))
+            return
+        health.report_exception(exc)
+        if isinstance(exc, RateLimitError):
             logger.warning("%s: Groq просит подождать (лимит запросов): %s", where, _format_stt_error(exc))
             self._stop.wait(STT_RATE_LIMIT_WAIT_SEC)
-            return None
-        except BadRequestError as exc:
-            logger.warning("%s: ошибка STT (BadRequestError): %s", where, _format_stt_error(exc))
-            return None
-        except (APIConnectionError, APITimeoutError) as exc:
+            return
+        if isinstance(exc, (APIConnectionError, APITimeoutError)):
             logger.warning(
                 "%s: нет связи с Groq (%s), повтор через %.0f с.", where, type(exc).__name__, self._stt_backoff_sec
             )
-            self._stop.wait(self._stt_backoff_sec)
-            self._stt_backoff_sec = min(self._stt_backoff_sec * 2, STT_ERROR_BACKOFF_MAX_SEC)
-            return None
-        except Exception as exc:
+        else:
             logger.warning("%s: ошибка STT (%s): %s", where, type(exc).__name__, _format_stt_error(exc))
-            self._stop.wait(self._stt_backoff_sec)
-            self._stt_backoff_sec = min(self._stt_backoff_sec * 2, STT_ERROR_BACKOFF_MAX_SEC)
-            return None
-        self._stt_backoff_sec = STT_ERROR_BACKOFF_START_SEC
-        return text
+        self._stop.wait(self._stt_backoff_sec)
+        self._stt_backoff_sec = min(self._stt_backoff_sec * 2, STT_ERROR_BACKOFF_MAX_SEC)
 
     def play_startup_greeting(self, wait: bool = True) -> str:
         self.ensure_tts_initialized()
         text = choose_startup_greeting(self._recent_greetings)
         self._recent_greetings = (self._recent_greetings + [text])[-2:]
-        logger.info("Джарвис > %s", text)
+        events.bus.emit(events.REPLY, text=text, source="voice")
         self.speak(text)
         if wait:
             self.wait_until_spoken(timeout=8.0)
@@ -749,14 +837,13 @@ class VoiceLoop:
                     return fn(command, on_token=on_token)
                 return fn(command)
         except Exception as exc:
-            safe_err = redact_secrets(str(exc))
-            print(f"[Техническая ошибка голосового вызова | {type(exc).__name__}] {safe_err}", flush=True)
+            events.emit_error("Техническая ошибка голосового вызова", exc)
             logger.exception("Внутренний сбой при обработке голосовой команды '%s'", command)
             return "❌ Сэр, произошел внутренний сбой при обработке команды. Подробности в консоли."
 
     def _speak_random_reply(self, replies: tuple[str, ...]) -> str:
         reply = random.choice(replies)
-        logger.info("Джарвис > %s", reply)
+        events.bus.emit(events.REPLY, text=reply, source="voice")
         self.speak(reply)
         return reply
 
@@ -916,7 +1003,7 @@ class VoiceLoop:
         if decision.action == "ignore":
             logger.info("(не перебиваю: %s) %s", decision.reason, text)
             return "ignored"
-        logger.info("Вы (перебили) > %s", text)
+        events.bus.emit(events.USER_TEXT, text=text, source="voice", note="перебили")
         self.interrupt()
         if decision.action == "stop":
             self._active_until = time.monotonic() + FOLLOWUP_SEC
@@ -926,6 +1013,7 @@ class VoiceLoop:
     def _run(self) -> None:
         try:
             self._init_tts()
+            self._init_wake_word()
             self._noise_floor = self._calibrate()
             self.play_startup_greeting(wait=True)
             self._precache_phrases()
@@ -939,6 +1027,9 @@ class VoiceLoop:
                     overlapped = self._last_phrase_overlapped
                     try:
                         if audio.size == 0 or (self._is_output_locked() and not overlapped):
+                            continue
+                        if self._should_skip_cloud(audio, overlapped):
+                            logger.info("(фоновая речь без «Джарвис» — в облако не отправляю)")
                             continue
 
                         text = self._transcribe_safely(audio, "Распознавание речи")
@@ -959,7 +1050,7 @@ class VoiceLoop:
                         logger.info("(фоновая речь — скажите «Джарвис», чтобы активировать) %s", text)
                         continue
 
-                    logger.info("Вы > %s", text)
+                    events.bus.emit(events.USER_TEXT, text=text, source="voice")
                     status = self.process_command_text(command, addressed_by_name=addressed)
                     if status == "exit":
                         break

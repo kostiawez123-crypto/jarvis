@@ -16,7 +16,6 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import winreg
-import winsound
 from pathlib import Path
 from typing import Any, Callable
 
@@ -34,9 +33,12 @@ except ImportError:
     PYCAW_AVAILABLE = False
 
 import config
+import timers
 from logger import get_logger
 from security import is_blocked_system_process, validate_app_launch_target
 from vision import look
+from desktop_tools import control_screen_brightness, find_files, manage_clipboard, open_file
+from notes import manage_notes
 
 logger = get_logger(__name__)
 
@@ -59,7 +61,7 @@ _DEMO_BLOCKED_POWER_ACTIONS: set[str] = {
 
 MAX_FACTS: int = 50
 MAX_FACT_LEN: int = 200
-MAX_TIMER_SECONDS: int = 86_400
+MAX_TIMER_SECONDS: int = timers.MAX_TIMER_SECONDS
 SUBPROCESS_TIMEOUT_SEC: int = 5
 
 _WIN_DIR: str = os.environ.get("SystemRoot", r"C:\Windows")
@@ -393,17 +395,19 @@ QUICK_SITES_MAP: dict[str, str] = {
     "почта": "https://mail.google.com",
 }
 
-_ACTIVE_TIMERS_LOCK = threading.Lock()
-_ACTIVE_TIMERS: list[threading.Timer] = []
-
-
 def cancel_all_timers() -> int:
-    with _ACTIVE_TIMERS_LOCK:
-        count = len(_ACTIVE_TIMERS)
-        for timer in _ACTIVE_TIMERS:
-            timer.cancel()
-        _ACTIVE_TIMERS.clear()
-        return count
+    """Отменяет все таймеры и напоминания (они удаляются и из файла)."""
+    return timers.manager.cancel_all()
+
+
+def start_timers() -> None:
+    """Загружает сохранённые таймеры и запускает их отсчёт (при запуске Джарвиса)."""
+    timers.manager.start()
+
+
+def stop_timers() -> None:
+    """Останавливает отсчёт при выходе; таймеры остаются в файле и сработают после перезапуска."""
+    timers.manager.stop()
 
 
 def _get_volume_interface_raw():
@@ -1182,59 +1186,46 @@ def get_weather(city: str = "Чадыр-Лунга") -> str:
 
 def set_timer(seconds: int, label: str = "Таймер Джарвиса") -> str:
     try:
-        total_seconds = int(seconds)
-        if total_seconds <= 0:
-            return "Ошибка: длительность таймера должна быть положительным числом секунд (> 0)."
-        if total_seconds > MAX_TIMER_SECONDS:
-            return f"Ошибка: максимальная длительность таймера — 24 часа ({MAX_TIMER_SECONDS} сек.)."
+        timer = timers.manager.add_timer(int(seconds), label)
+    except (TypeError, ValueError) as exc:
+        return f"Ошибка: {exc}."
+    duration = timers.format_duration(timer.due_at - time.time())
+    return f"Успешно: таймер №{timer.id} '{timer.label}' запущен на {duration.rstrip('.')}."
 
-        clean_label = " ".join((label or "Таймер Джарвиса").split())[:120]
-        timer_ref: list[threading.Timer] = []
 
-        def _timer_callback() -> None:
-            try:
-                with _ACTIVE_TIMERS_LOCK:
-                    if timer_ref and timer_ref[0] in _ACTIVE_TIMERS:
-                        _ACTIVE_TIMERS.remove(timer_ref[0])
+def set_reminder(time: str, label: str = "", date: str = "") -> str:
+    try:
+        when = timers.parse_reminder_time(time, date)
+        timer = timers.manager.add_reminder(when, label)
+    except (TypeError, ValueError) as exc:
+        return f"Ошибка: {exc}."
+    return f"Успешно: напоминание №{timer.id} '{timer.label}' — {timers.describe_due(timer)}."
 
-                logger.info("[ТАЙМЕР ДЖАРВИСА] Время вышло: %s (%d сек.)", clean_label, total_seconds)
-                for _ in range(3):
-                    winsound.Beep(1000, 350)
-                MB_OK = 0x00000000
-                MB_ICONINFORMATION = 0x00000040
-                MB_SYSTEMMODAL = 0x00001000
-                ctypes.windll.user32.MessageBoxW(
-                    0,
-                    f"Время вышло!\n\nНапоминание: {clean_label}",
-                    "Джарвис — Таймер",
-                    MB_OK | MB_ICONINFORMATION | MB_SYSTEMMODAL,
-                )
-            except Exception:
-                logger.exception("Ошибка в обработчике таймера '%s'", clean_label)
 
-        timer_thread = threading.Timer(total_seconds, _timer_callback)
-        timer_thread.daemon = True
-        timer_ref.append(timer_thread)
-
-        with _ACTIVE_TIMERS_LOCK:
-            _ACTIVE_TIMERS.append(timer_thread)
-
-        timer_thread.start()
-
-        hours, remainder = divmod(total_seconds, 3600)
-        minutes, secs = divmod(remainder, 60)
-        parts: list[str] = []
-        if hours:
-            parts.append(f"{hours} ч.")
-        if minutes:
-            parts.append(f"{minutes} мин.")
-        if secs or not parts:
-            parts.append(f"{secs} сек.")
-        formatted_duration = " ".join(parts)
-
-        return f"Успешно: таймер '{clean_label}' запущен в фоне на {formatted_duration}."
-    except Exception as exc:
-        return f"Ошибка при установке таймера: {exc}"
+def manage_timers(action: str = "list", target: str = "") -> str:
+    action_norm = (action or "list").strip().lower()
+    if action_norm in ("list", "show", "список", "показать"):
+        active = timers.manager.active()
+        if not active:
+            return "Активных таймеров и напоминаний нет."
+        lines = [
+            f"№{t.id} {'напоминание' if t.kind == timers.KIND_REMINDER else 'таймер'} "
+            f"'{t.label}' — {timers.describe_due(t)}"
+            for t in active
+        ]
+        return f"Активно: {len(active)}. " + "; ".join(lines) + "."
+    if action_norm in ("cancel", "delete", "remove", "отмена", "отменить", "удалить"):
+        if not (target or "").strip():
+            return "Ошибка: укажите номер или название таймера, который нужно отменить (target)."
+        cancelled = timers.manager.cancel(target)
+        if not cancelled:
+            return f"Таймер «{target}» не найден. Посмотрите список: action='list'."
+        names = ", ".join(f"№{t.id} '{t.label}'" for t in cancelled)
+        return f"Отменено: {names}."
+    if action_norm in ("cancel_all", "clear", "все", "отменить все"):
+        count = timers.manager.cancel_all()
+        return f"Отменено таймеров и напоминаний: {count}." if count else "Активных таймеров и так нет."
+    return f"Ошибка: неизвестное действие '{action}'. Доступно: list, cancel, cancel_all."
 
 
 def get_system_status() -> str:
@@ -1470,7 +1461,14 @@ TOOLS_MAP: dict[str, Callable[..., str]] = {
     "search_or_open_web": search_or_open_web,
     "get_weather": get_weather,
     "set_timer": set_timer,
+    "set_reminder": set_reminder,
+    "manage_timers": manage_timers,
     "get_system_status": get_system_status,
     "manage_jarvis_memory": manage_jarvis_memory,
     "look_at_screen_or_camera": look,
+    "manage_notes": manage_notes,
+    "manage_clipboard": manage_clipboard,
+    "control_screen_brightness": control_screen_brightness,
+    "find_files": find_files,
+    "open_file": open_file,
 }

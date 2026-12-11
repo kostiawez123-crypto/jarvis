@@ -20,9 +20,16 @@ def get_memory_file_path() -> Path:
     return DEMO_MEMORY_FILE_PATH if DEMO_MODE else MAIN_MEMORY_FILE_PATH
 
 
+# Пользователи этого компьютера. Джарвис обращается к ним только по этим полным именам или «сэр».
+# Первое имя — профиль по умолчанию.
+USER_NAMES: tuple[str, ...] = ("Константин", "Сергей")
+# Уменьшительные и разговорные формы имён, которые Джарвису запрещено использовать
+USER_NAME_FORBIDDEN_FORMS: tuple[str, ...] = ("Костя", "Костик", "Серёжа", "Серёга", "Серж")
+
+
 def get_default_user_name() -> str:
     """Возвращает имя профиля по умолчанию с учётом флага DEMO_MODE."""
-    return "Гость" if DEMO_MODE else "Константин"
+    return "Гость" if DEMO_MODE else USER_NAMES[0]
 
 
 # Параметры логирования (RotatingFileHandler)
@@ -84,6 +91,14 @@ VOICE_FOLLOWUP_SEC: float = 15.0
 VOICE_BARGE_IN: bool = True
 # Громкость Джарвиса (доля от обычной), пока поверх его ответа звучит чей-то голос
 VOICE_BARGE_IN_DUCK_GAIN: float = 0.3
+# Локальное слово «Джарвис» (wake_word.py): фраза уходит в Groq, только если в ней слышно обращение
+# (или она прозвучала сразу после ответа). Нужен пакет vosk (pip install vosk); модель около 45 МБ
+# скачивается сама при первом запуске. Выключено, пока не проверено на вашем голосе и микрофоне.
+VOICE_LOCAL_WAKE_WORD: bool = False
+WAKE_MODEL_NAME: str = "vosk-model-small-ru-0.22"
+WAKE_MODELS_DIR: Path = Path(os.environ.get("LOCALAPPDATA") or BASE_DIR) / "Jarvis" / "wake"
+# Как модель может услышать «Джарвис». Слова, которых нет в словаре модели, пропускаются (см. журнал).
+WAKE_WORD_VARIANTS: tuple[str, ...] = ("джарвис", "джервис", "жарвис", "ярвис", "джарвиз", "дарвис")
 # Писать в лог время распознавания, первого звука и пауз между фразами
 VOICE_TIMING_LOGS: bool = True
 
@@ -118,8 +133,35 @@ KEYRING_GROQ_KEY_NAME: str = "groq_api_key"
 # Ограничения буферов для стабильной работы в условиях ограниченной ОЗУ (8 ГБ)
 VOICE_AUDIO_QUEUE_MAXSIZE: int = 256
 
+# Таймеры и напоминания (timers.py): хранятся в файле и переживают перезапуск
+TIMERS_FILE_PATH: Path = BASE_DIR / ("demo_timers.json" if DEMO_MODE else "jarvis_timers.json")
+# Запасное уведомление без интерфейса: системное окно Windows и звуковой сигнал.
+# Окно Джарвиса, когда появится, само показывает уведомления — тогда TIMER_SYSTEM_POPUP можно выключить.
+TIMER_SYSTEM_POPUP: bool = True
+TIMER_BEEP: bool = True
+
+# Заметки и список дел (notes.py)
+NOTES_FILE_PATH: Path = BASE_DIR / ("demo_notes.json" if DEMO_MODE else "jarvis_notes.json")
+
+# Папки пользователя, в которых Джарвис ищет и открывает файлы (find_files / open_file).
+# За их пределы инструменты с путями не выходят: это проверяет шлюз безопасности.
+_HOME: Path = Path.home()
+_ONEDRIVE: Path | None = Path(os.environ["OneDrive"]) if os.environ.get("OneDrive") else None
+USER_FILE_DIRECTORIES: tuple[Path, ...] = tuple(
+    dict.fromkeys(
+        [_HOME / name for name in ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos")]
+        + ([_ONEDRIVE / "Desktop", _ONEDRIVE / "Documents", _ONEDRIVE / "Pictures"] if _ONEDRIVE else [])
+    )
+)
+FILE_SEARCH_MAX_RESULTS: int = 10
+FILE_SEARCH_TIME_BUDGET_SEC: float = 4.0
+
+# Проверка связи (health.py): как часто проверять Groq, пока он недоступен, и когда всё в порядке
+HEALTH_CHECK_FAILED_EVERY_SEC: float = 30.0
+HEALTH_CHECK_OK_EVERY_SEC: float = 300.0
+
 # Настройки шлюза безопасности (Security Gate) и голосового HITL
-ALLOWED_DIRECTORIES: tuple[Path, ...] = (BASE_DIR,)
+ALLOWED_DIRECTORIES: tuple[Path, ...] = (BASE_DIR, *USER_FILE_DIRECTORIES)
 CONFIRM_APP_CLOSE: bool = False
 HITL_TIMEOUT_SEC: float = 8.0
 HITL_CONFIRM_WORDS: tuple[str, ...] = (

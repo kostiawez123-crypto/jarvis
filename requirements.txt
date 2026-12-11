@@ -1,5 +1,5 @@
 # Основной SDK и HTTP-клиент для работы с моделью openai/gpt-oss-120b и Whisper STT (Groq API)
-openai>=1.0.0
+openai>=1.0.0,<3  # openai 3.x перешёл на httpx2 и ломает httpx.Timeout в brain.py
 httpx>=0.27.0
 
 # Безопасное хранение API-ключей в системном Диспетчере учётных данных Windows
@@ -14,5 +14,16 @@ comtypes>=1.4.0
 sounddevice>=0.4.6
 numpy>=1.26
 edge-tts>=7.0.0
+aiohttp>=3.9
 num2words>=0.5.13
 miniaudio>=1.59
+
+# Необязательно: локальное слово «Джарвис» без отправки фоновой речи в облако
+# (включается config.VOICE_LOCAL_WAKE_WORD = True)
+# vosk>=0.3.45
+# Основной голос без интернета (piper_tts.py): нейросеть Piper и перевод текста в фонемы
+sherpa-onnx>=2.0.3
+espeakng-loader>=0.2.4
+# Зрение (vision.py): снимок экрана и кадр с веб-камеры
+mss>=10.0
+opencv-python>=4.10

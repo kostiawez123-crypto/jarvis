@@ -8,6 +8,7 @@ import threading
 from typing import Any, Callable, Iterator
 
 import config
+import events
 from logger import get_logger
 
 logger = get_logger(__name__)
@@ -47,6 +48,12 @@ SAFE_TOOLS: frozenset[str] = frozenset({
     "get_weather",
     "set_timer",
     "control_system_volume",
+    "look_at_screen_or_camera",
+    "set_reminder",
+    "manage_timers",
+    "manage_clipboard",
+    "control_screen_brightness",
+    "find_files",
 })
 
 WHITELISTED_TOOLS: frozenset[str] = SAFE_TOOLS | frozenset({
@@ -54,6 +61,8 @@ WHITELISTED_TOOLS: frozenset[str] = SAFE_TOOLS | frozenset({
     "install_steam_game",
     "manage_jarvis_memory",
     "manage_system_power",
+    "manage_notes",
+    "open_file",
 })
 
 _APP_SAFE_ACTIONS: frozenset[str] = frozenset({
@@ -147,6 +156,12 @@ _MEMORY_CRITICAL_ACTIONS: frozenset[str] = frozenset({
     "забыть",
     "удалить",
 })
+
+_NOTES_SAFE_ACTIONS: frozenset[str] = frozenset({
+    "add", "добавить", "запиши", "list", "show", "список", "показать",
+    "done", "complete", "сделано", "выполнено", "clear_done", "очистить сделанное",
+})
+_NOTES_CRITICAL_ACTIONS: frozenset[str] = frozenset({"delete", "remove", "удалить", "clear", "очистить"})
 
 _POWER_SAFE_ACTIONS: frozenset[str] = frozenset({
     "cancel",
@@ -273,6 +288,19 @@ def _is_path_allowed(raw_path: Any) -> bool:
     return False
 
 
+def _ask_confirmation(channel: str, action_desc: str, ask: Callable[[], bool]) -> bool:
+    """Спрашивает подтверждение и объявляет об этом в шину (окно покажет, что Джарвис ждёт ответа)."""
+    approved = False
+    events.bus.emit(events.CONFIRM_REQUEST, action=action_desc, channel=channel)
+    events.activity.set("confirming", True)
+    try:
+        approved = bool(ask())
+        return approved
+    finally:
+        events.activity.set("confirming", False)
+        events.bus.emit(events.CONFIRM_RESULT, action=action_desc, approved=approved)
+
+
 def classify_tool_call(func_name: str, accepted_args: dict[str, Any]) -> tuple[SecurityLevel, str]:
     """Классифицирует вызов инструмента LLM по уровням безопасности 0, 1 и 2."""
     if func_name not in WHITELISTED_TOOLS:
@@ -322,6 +350,25 @@ def classify_tool_call(func_name: str, accepted_args: dict[str, Any]) -> tuple[S
                 return SecurityLevel.CRITICAL, "полная очистка фактов в памяти"
             return SecurityLevel.CRITICAL, "удаление данных из памяти"
         return SecurityLevel.FORBIDDEN, f"недопустимое действие '{action}' для manage_jarvis_memory"
+
+    if func_name == "manage_notes":
+        if action in _NOTES_SAFE_ACTIONS:
+            return SecurityLevel.SAFE, f"заметки ({action})"
+        if action in _NOTES_CRITICAL_ACTIONS:
+            if action in ("clear", "очистить"):
+                return SecurityLevel.CRITICAL, "удаление всех заметок" if not accepted_args.get("kind") else (
+                    f"удаление всех записей типа «{accepted_args.get('kind')}»"
+                )
+            return SecurityLevel.CRITICAL, f"удаление заметки «{accepted_args.get('text', '')}»"
+        return SecurityLevel.FORBIDDEN, f"недопустимое действие '{action}' для manage_notes"
+
+    if func_name == "open_file":
+        from desktop_tools import EXECUTABLE_EXTENSIONS
+
+        target = str(accepted_args.get("path", "")).strip().strip('"')
+        if Path(target).suffix.lower() in EXECUTABLE_EXTENSIONS:
+            return SecurityLevel.FORBIDDEN, f"запуск программ и сценариев через open_file запрещён ({Path(target).name})"
+        return SecurityLevel.SAFE, f"открытие файла {Path(target).name}"
 
     if func_name == "manage_system_power":
         if action in _POWER_SAFE_ACTIONS:
@@ -384,7 +431,7 @@ def execute_through_security_gate(
                 action_desc,
             )
             try:
-                approved = bool(cli_handler(action_desc))
+                approved = _ask_confirmation("cli", action_desc, lambda: cli_handler(action_desc))
             except Exception:
                 logger.exception("[Security Gate | CLI HITL] Сбой консольного обработчика подтверждения")
                 approved = False
@@ -410,7 +457,9 @@ def execute_through_security_gate(
                 action_desc,
             )
             try:
-                approved = bool(voice_handler(action_desc, config.HITL_TIMEOUT_SEC))
+                approved = _ask_confirmation(
+                    "voice", action_desc, lambda: voice_handler(action_desc, config.HITL_TIMEOUT_SEC)
+                )
             except Exception:
                 logger.exception("[Security Gate | HITL] Сбой голосового обработчика подтверждения")
                 approved = False

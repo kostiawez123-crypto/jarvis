@@ -4,7 +4,15 @@ secrets.json
 # Локальная память и временные файлы ассистента
 jarvis_memory.json
 demo_memory.json
+jarvis_timers.json
+demo_timers.json
+jarvis_notes.json
+demo_notes.json
 *.tmp
+
+# Кэш озвученных фраз и голосовые настройки конкретного компьютера
+tts_cache/
+voice_settings.json
 
 # Логи приложения
 logs/

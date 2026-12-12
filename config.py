@@ -87,6 +87,13 @@ VOICE_FOLLOWUP_SEC: float = 15.0
 VOICE_BARGE_IN: bool = True
 # Громкость Джарвиса (доля от обычной), пока поверх его ответа звучит чей-то голос
 VOICE_BARGE_IN_DUCK_GAIN: float = 0.3
+# Определение речи нейросетью Silero (vad.py): запись включает голос, а не любой громкий звук
+# (вентилятор, клавиатура, музыка, хлопок двери). Модель около 0,6 МБ скачивается сама при
+# первом запуске, пока она качается — слушаю по громкости. False — только по громкости, как раньше.
+VOICE_VAD: bool = True
+# 0..1: выше — строже (меньше ложных срабатываний на шум, но тихую речь издалека можно пропустить)
+VAD_THRESHOLD: float = 0.5
+VAD_MODELS_DIR: Path = Path(os.environ.get("LOCALAPPDATA") or BASE_DIR) / "Jarvis" / "vad"
 # Писать в лог время распознавания, первого звука и пауз между фразами
 VOICE_TIMING_LOGS: bool = True
 
@@ -96,6 +103,17 @@ LLM_MODEL_ID: str = "openai/gpt-oss-120b"
 STT_MODEL_ID: str = "whisper-large-v3-turbo"
 # Сколько модель «думает» перед ответом: "low" заметно уменьшает задержку до первого слова
 LLM_REASONING_EFFORT: str | None = "low"
+
+# Распознавание речи прямо на компьютере (local_stt.py): модель GigaAM v3, без интернета.
+#   "fallback" — обычно распознаёт Groq, а без интернета, при сбое Groq или исчерпанном лимите — компьютер;
+#   "always"   — всегда компьютер: голос не уходит в облако (в Groq идёт только текст команды);
+#   "off"      — только Groq.
+# Модель (около 163 МБ) скачивается сама при первом запуске, в памяти занимает около 300 МБ.
+# Пока она качается и загружается, распознаёт Groq — даже в режиме "always".
+STT_LOCAL_MODE: str = "fallback"
+STT_LOCAL_MODEL: str = "sherpa-onnx-nemo-ctc-punct-giga-am-v3-russian-2025-12-16"
+STT_LOCAL_MODELS_DIR: Path = Path(os.environ.get("LOCALAPPDATA") or BASE_DIR) / "Jarvis" / "asr"
+STT_LOCAL_THREADS: int = 2
 
 # Зрение (vision.py): снимок экрана или кадр с веб-камеры смотрит модель Groq, понимающая
 # картинки (основная модель понимает только текст). Снимки на диск не сохраняются.

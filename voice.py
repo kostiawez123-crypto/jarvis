@@ -20,7 +20,7 @@ from openai import APIConnectionError, APITimeoutError, BadRequestError, RateLim
 import barge_in
 import config
 import events
-from health import MIC, SPEECH, health
+from health import AI, MIC, NETWORK, SPEECH, STT, health
 from brain import EXIT_COMMANDS, get_ai_client, warm_up_connection
 from logger import get_logger
 from security import hitl_channel_context, register_hitl_handler
@@ -41,7 +41,9 @@ from speech_phrases import (
 from tts_cache import PhraseCache
 from voice_engine import CODE_ON_SCREEN_PHRASE, SentenceStreamBuffer, VoiceEngine
 from voice_settings import VoiceSettings, parse_voice_command
+import local_stt
 import piper_tts
+import vad
 from piper_tts import PiperSpeech
 from windows_tts import WindowsSpeech
 
@@ -95,6 +97,12 @@ POST_TTS_MUTE_SEC = 0.30
 # а фраза-перебивка короче обычной команды
 BARGE_IN_START_BLOCKS = 6
 BARGE_IN_MAX_PHRASE_SEC = 8.0
+# С нейросетью Silero (vad.py) шум отсекает она, поэтому порог громкости мягче:
+# тихая речь записывается, а громкий вентилятор — нет
+VAD_START_NOISE_FACTOR = 2.5
+VAD_START_MIN_THRESHOLD = 0.003
+VAD_KEEP_MIN_THRESHOLD = MIN_THRESHOLD * 0.5
+VAD_MIN_PEAK = 0.0045
 
 WHISPER_MAX_NO_SPEECH_PROB = 0.45
 WHISPER_MIN_AVG_LOGPROB = -0.80
@@ -150,9 +158,42 @@ def is_hallucination(text: str) -> bool:
     return norm == prompt_norm or (len(norm.split()) >= 2 and f" {norm} " in f" {prompt_norm} ")
 
 
+# Ослышки, которых нет в WAKE_RE («Джарес», «Джарлис» — так слышит модель на компьютере):
+# слово похоже на «джарвис» с точностью до двух букв и начинается так же
+_WORD_RE = re.compile(r"[а-яёa-z]+", re.IGNORECASE)
+_WAKE_TARGET = "джарвис"
+_WAKE_FUZZY_PREFIXES = ("дж", "жар", "чар")
+_WAKE_FUZZY_MAX_DISTANCE = 2
+
+
+def _edit_distance(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _is_misheard_wake(word: str) -> bool:
+    w = word.lower().replace("ё", "е")
+    if not 5 <= len(w) <= 9 or not w.startswith(_WAKE_FUZZY_PREFIXES):
+        return False
+    return _edit_distance(w, _WAKE_TARGET) <= _WAKE_FUZZY_MAX_DISTANCE
+
+
+def normalize_wake_word(text: str) -> str:
+    """«Джарес, который час» -> «Джарвис, который час»: похожие ослышки заменяются на имя."""
+    if not text:
+        return text or ""
+    return _WORD_RE.sub(lambda m: "Джарвис" if _is_misheard_wake(m.group(0)) else m.group(0), text)
+
+
 def extract_wake_command(text: str) -> tuple[bool, str]:
     """Ищет слово «Джарвис» (и его ослышки). Возвращает (было_обращение, текст_без_обращения)."""
-    if not WAKE_RE.search(text or ""):
+    text = normalize_wake_word(text or "")
+    if not WAKE_RE.search(text):
         return False, (text or "").strip(" ,.!?—-")
     command = re.sub(rf"[\s,.!?—-]*(?:{WAKE_RE.pattern})[\s,.!?—-]*", " ", text, flags=re.IGNORECASE)
     command = command.strip(" ,.!?—-")
@@ -238,7 +279,11 @@ def _select_input_device() -> tuple[int | None, str]:
 
 
 class VoiceLoop:
-    """Голосовой цикл Джарвиса (Half-Duplex): VAD, Whisper STT и синтез речи Piper."""
+    """Голосовой цикл Джарвиса: VAD, распознавание (Groq Whisper или на компьютере) и синтез речи."""
+
+    # Подключаются в фоне, когда модели скачаны и загружены; до этого None — работает как раньше
+    _vad: vad.SpeechDetector | None = None
+    _local_stt: local_stt.LocalRecognizer | None = None
 
     def __init__(self, assistant: "JarvisAssistant") -> None:
         self.assistant = assistant
@@ -460,6 +505,64 @@ class VoiceLoop:
         events.activity.set_exclusive("mic", enabled)
         logger.info("Микрофон %s.", "включён" if enabled else "выключен")
 
+    def _init_vad(self) -> None:
+        """Нейросеть Silero, отличающая речь от шума (config.VOICE_VAD). Модель при первом запуске качается в фоне."""
+        if not config.VOICE_VAD:
+            return
+        if not vad.dependencies_available():
+            logger.warning("Определение речи Silero выключено: не установлен пакет sherpa-onnx. Слушаю по громкости.")
+            return
+        if vad.is_installed():
+            detector = vad.create()
+            if detector is not None:
+                self._attach_vad(detector)
+        else:
+            vad.install_in_background(self._attach_vad)
+
+    def _attach_vad(self, detector: vad.SpeechDetector) -> None:
+        self._vad = detector
+        logger.info("Определение речи Silero включено: шум больше не включает запись.")
+
+    def _vad_heard(self, block: np.ndarray) -> bool:
+        """Silero слышит в блоке речь. Без модели — True: решает только громкость, как раньше."""
+        detector = self._vad
+        if detector is None:
+            return True
+        try:
+            return detector.is_speech(block)
+        except Exception:
+            logger.exception("Сбой определения речи Silero — дальше слушаю по громкости")
+            self._vad = None
+            return True
+
+    def _init_local_stt(self) -> None:
+        """Распознавание на компьютере (config.STT_LOCAL_MODE). Модель скачивается и загружается в фоне."""
+        if local_stt.mode() == local_stt.MODE_OFF:
+            return
+        if not local_stt.dependencies_available():
+            logger.warning("Распознавание на компьютере выключено: не установлен пакет sherpa-onnx.")
+            return
+        if local_stt.mode() == local_stt.MODE_ALWAYS:
+            logger.info("Пока модель распознавания загружается, речь распознаёт Groq.")
+        local_stt.load_or_install(self._attach_local_stt)
+
+    def _attach_local_stt(self, recognizer: local_stt.LocalRecognizer) -> None:
+        self._local_stt = recognizer
+        if local_stt.mode() == local_stt.MODE_ALWAYS:
+            logger.info("Речь распознаётся на компьютере: голос больше не уходит в облако.")
+            health.report(STT, True, recognizer.name)
+        else:
+            logger.info("Распознавание на компьютере готово: включится само, если Groq недоступен.")
+
+    def _prefer_local_stt(self) -> bool:
+        """Распознавать на компьютере: так настроено или Groq сейчас недоступен (нет сети, ключа, лимита)."""
+        if self._local_stt is None:
+            return False
+        if local_stt.mode() == local_stt.MODE_ALWAYS:
+            return True
+        status = health.snapshot()
+        return status[NETWORK].ok is False or status[AI].ok is False
+
     def _on_timer_event(self, event: events.Event) -> None:
         """Сработавший таймер или напоминание Джарвис произносит вслух (после текущей фразы)."""
         if event.get("action") != "fired" or self._stop.is_set():
@@ -578,8 +681,19 @@ class VoiceLoop:
         barge_in=True — слушать и пока Джарвис говорит: порог тогда выше уровня эха,
         Джарвис на время фразы приглушается, а self._last_phrase_overlapped = True
         сообщает, что фраза прозвучала поверх его речи.
+
+        Если подключена нейросеть Silero (self._vad), блок считается речью, только когда он
+        похож на голос; порог громкости тогда мягче, а громкий шум без голоса — это тишина.
         """
         self._last_phrase_overlapped = False
+        use_vad = self._vad is not None
+        if use_vad:
+            try:
+                self._vad.reset()
+            except Exception:
+                logger.exception("Сбой определения речи Silero — дальше слушаю по громкости")
+                self._vad = None
+                use_vad = False
         pre_roll: collections.deque[np.ndarray] = collections.deque(
             maxlen=max(1, int(PRE_ROLL_SEC / FRAME_SEC))
         )
@@ -603,15 +717,16 @@ class VoiceLoop:
                 continue
 
             rms = float(np.sqrt(np.mean(block ** 2)))
+            heard = self._vad_heard(block) if use_vad else True
             noise_est = min(self._noise_floor, MAX_NOISE_FLOOR)
-            start_threshold = max(noise_est * 4.5, START_MIN_THRESHOLD)
+            start_threshold = self._start_threshold(noise_est, use_vad and not speaking)
             blocks_needed = START_BLOCKS
             if speaking:
                 start_threshold = self._speech_levels.start_threshold(start_threshold)
                 blocks_needed = BARGE_IN_START_BLOCKS
             pre_roll.append(block)
 
-            if rms > start_threshold:
+            if rms > start_threshold and heard:
                 loud_run += 1
                 if loud_run >= blocks_needed:
                     overlapped = speaking
@@ -651,12 +766,15 @@ class VoiceLoop:
 
             frames.append(block)
             rms = float(np.sqrt(np.mean(block ** 2)))
+            heard = self._vad_heard(block) if use_vad else True
             max_peak = max(max_peak, float(np.max(np.abs(block))))
             keep_threshold = max(min(self._noise_floor, MAX_NOISE_FLOOR) * 2.3, MIN_THRESHOLD)
             if speaking:
                 overlapped = True
                 keep_threshold = self._speech_levels.keep_threshold(keep_threshold)
-            if rms > keep_threshold:
+            elif use_vad:
+                keep_threshold = VAD_KEEP_MIN_THRESHOLD
+            if rms > keep_threshold and heard:
                 speech_blocks += 1
                 silent = max(0, silent - 2) if silent > 3 else 0
             else:
@@ -671,8 +789,9 @@ class VoiceLoop:
             return np.zeros(0, dtype=np.float32)
 
         noise = min(self._noise_floor, MAX_NOISE_FLOOR)
-        final_start_thresh = max(noise * 4.5, START_MIN_THRESHOLD)
-        if max_peak < max(final_start_thresh * 1.25, 0.0065):
+        final_start_thresh = self._start_threshold(noise, use_vad and not overlapped)
+        min_peak = VAD_MIN_PEAK if use_vad and not overlapped else 0.0065
+        if max_peak < max(final_start_thresh * 1.25, min_peak):
             return np.zeros(0, dtype=np.float32)
 
         audio = np.concatenate(frames) if frames else np.zeros(0, dtype=np.float32)
@@ -701,6 +820,13 @@ class VoiceLoop:
         return audio
 
     @staticmethod
+    def _start_threshold(noise: float, with_vad: bool) -> float:
+        """Громкость, с которой блок может начать фразу. С Silero ниже: шум отсекает она."""
+        if with_vad:
+            return max(noise * VAD_START_NOISE_FACTOR, VAD_START_MIN_THRESHOLD)
+        return max(noise * 4.5, START_MIN_THRESHOLD)
+
+    @staticmethod
     def _filter_whisper_result(result: object) -> str:
         segments = getattr(result, "segments", None)
         if segments:
@@ -721,17 +847,49 @@ class VoiceLoop:
             text = " ".join(valid_parts).strip()
         else:
             text = (getattr(result, "text", "") or "").strip()
+        return VoiceLoop._clean_transcript(text)
 
+    @staticmethod
+    def _clean_transcript(text: str) -> str:
+        """Пустая строка вместо «галлюцинаций» на шуме и обрывков без букв."""
+        text = (text or "").strip()
         if not text or is_hallucination(text):
             return ""
         if sum(1 for ch in text if ch.isalpha()) < 2:
             return ""
         return text
 
-    def _transcribe(self, audio: np.ndarray) -> str:
+    @staticmethod
+    def _too_short_or_quiet(audio: np.ndarray) -> bool:
         if audio.size < int(MIN_PHRASE_SEC * STT_SAMPLE_RATE):
+            return True
+        return float(np.sqrt(np.mean(audio ** 2))) < MIN_THRESHOLD * 0.8
+
+    def _transcribe_locally(self, audio: np.ndarray, where: str) -> str | None:
+        """Распознаёт фразу моделью на компьютере. None — модель дала сбой (он в журнале)."""
+        recognizer = self._local_stt
+        if recognizer is None:
+            return None
+        if self._too_short_or_quiet(audio):
             return ""
-        if float(np.sqrt(np.mean(audio ** 2))) < MIN_THRESHOLD * 0.8:
+        started = time.monotonic()
+        try:
+            text = recognizer.transcribe(audio, STT_SAMPLE_RATE)
+        except Exception as exc:
+            logger.exception("%s: сбой распознавания на компьютере", where)
+            health.report(STT, False, f"распознавание на компьютере: {type(exc).__name__}")
+            return None
+        if config.VOICE_TIMING_LOGS:
+            logger.info(
+                "[тайминг] распознавание на компьютере %.1f с речи заняло %d мс",
+                audio.size / STT_SAMPLE_RATE,
+                (time.monotonic() - started) * 1000,
+            )
+        health.report(STT, True, recognizer.name)
+        return self._clean_transcript(text)
+
+    def _transcribe(self, audio: np.ndarray) -> str:
+        if self._too_short_or_quiet(audio):
             return ""
 
         started = time.monotonic()
@@ -755,33 +913,54 @@ class VoiceLoop:
         return self._filter_whisper_result(result)
 
     def _transcribe_safely(self, audio: np.ndarray, where: str) -> str | None:
-        """Распознаёт речь; при ошибке ждёт с нарастающей паузой и возвращает None."""
+        """Распознаёт речь: Groq или модель на компьютере (config.STT_LOCAL_MODE).
+
+        Если Groq не ответил, а модель на компьютере есть, эта же фраза сразу распознаётся
+        на компьютере, без паузы; следующие фразы идут туда же, пока проверка связи (health.py)
+        не увидит, что Groq снова доступен. Без модели при ошибке — пауза с нарастанием и None.
+        """
+        if self._prefer_local_stt():
+            return self._transcribe_locally(audio, where)
         try:
             text = self._transcribe(audio)
         except Exception as exc:
-            self._handle_stt_error(exc, where)
+            local_ready = self._local_stt is not None and not isinstance(exc, BadRequestError)
+            self._handle_stt_error(exc, where, wait=not local_ready)
+            if local_ready:
+                logger.info("%s: Groq недоступен — распознаю на компьютере.", where)
+                return self._transcribe_locally(audio, where)
             return None
         health.report_ai_ok()
+        health.report(STT, True, "Groq Whisper")
         self._stt_backoff_sec = STT_ERROR_BACKOFF_START_SEC
         return text
 
-    def _handle_stt_error(self, exc: Exception, where: str) -> None:
-        """Пишет ошибку распознавания в журнал, сообщает статус и выжидает паузу перед следующей попыткой."""
+    def _handle_stt_error(self, exc: Exception, where: str, wait: bool = True) -> None:
+        """Пишет ошибку распознавания в журнал, сообщает статус и (wait=True) выжидает паузу перед следующей попыткой."""
         if isinstance(exc, BadRequestError):
             # Groq не принял этот кусок звука — связь и ключ при этом в порядке
             logger.warning("%s: ошибка STT (BadRequestError): %s", where, _format_stt_error(exc))
             return
         health.report_exception(exc)
+        if wait:  # модели на компьютере нет — распознавать нечем, пока Groq не вернётся
+            local_note = "" if local_stt.mode() == local_stt.MODE_OFF else ", а модель на компьютере ещё не готова"
+            health.report(STT, False, f"Groq не распознаёт речь{local_note}")
         if isinstance(exc, RateLimitError):
             logger.warning("%s: Groq просит подождать (лимит запросов): %s", where, _format_stt_error(exc))
-            self._stop.wait(STT_RATE_LIMIT_WAIT_SEC)
+            if wait:
+                self._stop.wait(STT_RATE_LIMIT_WAIT_SEC)
             return
         if isinstance(exc, (APIConnectionError, APITimeoutError)):
-            logger.warning(
-                "%s: нет связи с Groq (%s), повтор через %.0f с.", where, type(exc).__name__, self._stt_backoff_sec
-            )
+            if wait:
+                logger.warning(
+                    "%s: нет связи с Groq (%s), повтор через %.0f с.", where, type(exc).__name__, self._stt_backoff_sec
+                )
+            else:
+                logger.warning("%s: нет связи с Groq (%s).", where, type(exc).__name__)
         else:
             logger.warning("%s: ошибка STT (%s): %s", where, type(exc).__name__, _format_stt_error(exc))
+        if not wait:
+            return
         self._stop.wait(self._stt_backoff_sec)
         self._stt_backoff_sec = min(self._stt_backoff_sec * 2, STT_ERROR_BACKOFF_MAX_SEC)
 
@@ -941,7 +1120,8 @@ class VoiceLoop:
     @staticmethod
     def _command_after_wake(text: str) -> str:
         """Команда после «Джарвис» в фразе-перебивке: «…градусов. Джарвис, а завтра?» -> «а завтра?»."""
-        match = WAKE_RE.search(text or "")
+        text = normalize_wake_word(text or "")
+        match = WAKE_RE.search(text)
         if match is not None:
             tail = text[match.end():].strip(" ,.!?—-")
             if tail:
@@ -980,6 +1160,8 @@ class VoiceLoop:
     def _run(self) -> None:
         try:
             self._init_tts()
+            self._init_vad()
+            self._init_local_stt()
             self._noise_floor = self._calibrate()
             self.play_startup_greeting(wait=True)
             self._precache_phrases()

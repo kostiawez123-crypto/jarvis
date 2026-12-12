@@ -30,7 +30,7 @@ CONFIRM_REQUEST = "confirm_request"  # action, channel: нужно подтве�
 CONFIRM_RESULT = "confirm_result"    # action, approved
 TIMER = "timer"                      # action ("set" | "fired" | "cancelled"), id, label, kind, seconds, missed
 ERROR = "error"                      # where, kind (имя исключения), message (без секретов)
-HEALTH = "health"                    # component ("ai" | "network" | "mic" | "speech"), ok, detail
+HEALTH = "health"                    # component ("ai" | "network" | "mic" | "speech" | "stt"), ok, detail
 
 ALL_EVENTS: tuple[str, ...] = (
     STATE,

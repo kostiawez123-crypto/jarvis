@@ -738,6 +738,9 @@ class EdgeTTSVoiceEngine:
         self._on_playback_end = on_playback_end
         self._cache = cache
         self._volume = float(volume)
+        # Приглушение на время, пока пользователь говорит поверх ответа (перебивание)
+        self._duck_gain = 1.0
+        self._duck_applied = 1.0
         self._cues: dict[str, np.ndarray] = {}
 
         self._executor = ThreadPoolExecutor(
@@ -836,6 +839,18 @@ class EdgeTTSVoiceEngine:
     def set_volume(self, gain: float) -> None:
         """Громкость применяется при воспроизведении, поэтому меняется сразу и не портит кэш."""
         self._volume = max(0.05, float(gain))
+
+    def duck(self, gain: float = 1.0) -> None:
+        """Временно приглушает речь (gain < 1) или возвращает обычную громкость (1.0).
+
+        Действует на ходу, плавно, со следующего кусочка звука. Сбрасывается сам,
+        когда ответ закончился или оборван через interrupt().
+        """
+        self._duck_gain = min(1.0, max(0.0, float(gain)))
+
+    @property
+    def ducked(self) -> bool:
+        return self._duck_gain < 0.999
 
     def wait_until_done(self, timeout: float | None = None) -> bool:
         deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
@@ -966,6 +981,7 @@ class EdgeTTSVoiceEngine:
                 if self._batch_notified:
                     self._batch_notified = False
                     notify_end = True
+                self._duck_gain = 1.0
                 self._idle_cond.notify_all()
         if notify_end and self._on_playback_end is not None:
             try:
@@ -978,6 +994,7 @@ class EdgeTTSVoiceEngine:
         with self._state_lock:
             self._generation += 1
             self._abort_playback.set()
+            self._duck_gain = 1.0
 
             drained = 0
             while True:
@@ -1266,6 +1283,17 @@ class EdgeTTSVoiceEngine:
             out *= np.float32(0.98 / peak)  # громче, но без хрипа от перегруза
         return out
 
+    def _apply_duck(self, block: np.ndarray) -> np.ndarray:
+        """Приглушение с плавным переходом внутри блока — без щелчков."""
+        target, current = self._duck_gain, self._duck_applied
+        block = np.ascontiguousarray(block, dtype=np.float32)
+        if abs(target - current) > 1e-3:
+            self._duck_applied = target
+            return block * np.linspace(current, target, block.size, dtype=np.float32)
+        if target < 0.999:
+            return block * np.float32(target)
+        return block
+
     def _play_pcm(self, pcm: np.ndarray, gen: int, is_cue: bool = False) -> None:
         block_samples = max(256, int(self.sample_rate * PLAYBACK_BLOCK_SEC))
         stream = self._ensure_stream()
@@ -1278,7 +1306,7 @@ class EdgeTTSVoiceEngine:
         for start in range(0, pcm.size, block_samples):
             if self._abort_playback.is_set() or self._is_stale(gen):
                 return
-            stream.write(np.ascontiguousarray(pcm[start : start + block_samples], dtype=np.float32))
+            stream.write(self._apply_duck(pcm[start : start + block_samples]))
 
         with self._state_lock:
             more_coming = self._unfinished_segments > 1

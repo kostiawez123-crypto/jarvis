@@ -17,13 +17,16 @@ import numpy as np
 import sounddevice as sd
 from openai import APIConnectionError, APITimeoutError, BadRequestError, RateLimitError
 
+import barge_in
 import config
 from brain import EXIT_COMMANDS, get_ai_client
 from logger import get_logger, redact_secrets
 from security import hitl_channel_context, register_hitl_handler
 from speech_phrases import (
+    CANCELLED_PHRASE,
     ERROR_REPLY_PREFIXES,
     EXIT_VOICE_COMMANDS,
+    PRECACHE_PHRASES,
     SOFT_EXIT_VOICE_COMMANDS,
     TTS_TECH_ERROR_PHRASE,
     WAKE_REPLIES,
@@ -33,7 +36,12 @@ from speech_phrases import (
     quick_replies_for,
     strip_leading_greeting,
 )
-from voice_engine import EdgeTTSVoiceEngine, SentenceStreamBuffer
+from tts_cache import PhraseCache
+from voice_engine import CODE_ON_SCREEN_PHRASE, EdgeTTSVoiceEngine, SentenceStreamBuffer
+from voice_settings import VoiceSettings, parse_voice_command
+import piper_tts
+from piper_tts import PiperSpeech
+from windows_tts import WindowsSpeech
 
 if TYPE_CHECKING:
     from main import JarvisAssistant
@@ -81,6 +89,10 @@ START_MIN_THRESHOLD = 0.0045
 MAX_NOISE_FLOOR = 0.008
 MIC_WARMUP_SEC = 0.55
 POST_TTS_MUTE_SEC = 0.30
+# Перебивание: голос поверх речи Джарвиса должен звучать дольше (меньше ложных срабатываний),
+# а фраза-перебивка короче обычной команды
+BARGE_IN_START_BLOCKS = 6
+BARGE_IN_MAX_PHRASE_SEC = 8.0
 
 WHISPER_MAX_NO_SPEECH_PROB = 0.45
 WHISPER_MIN_AVG_LOGPROB = -0.80
@@ -93,7 +105,8 @@ FOLLOWUP_SEC = config.VOICE_FOLLOWUP_SEC
 STT_MODEL = config.STT_MODEL_ID
 
 WAKE_RE = re.compile(
-    r"\b(джарвис\w*|джарвиз\w*|джервис\w*|джервиз\w*|жарвис\w*|жарвиз\w*|джарвес\w*|дарвис\w*|ярвис\w*|jarvis)\b",
+    r"\b(джарвис\w*|джарвиз\w*|джервис\w*|джервиз\w*|джорвис\w*|джорвиз\w*|джавис\w*|джарвес\w*|"
+    r"жарвис\w*|жарвиз\w*|чарвис\w*|дарвис\w*|ярвис\w*|jarvis|jarvys|jervis|javis)\b",
     re.IGNORECASE,
 )
 
@@ -128,7 +141,11 @@ def is_hallucination(text: str) -> bool:
     if norm in HALLUCINATION_EXACT:
         return True
     prompt_norm = normalize_phrase(config.STT_PROMPT)
-    return bool(prompt_norm) and norm == prompt_norm
+    if not prompt_norm or not norm:
+        return False
+    # Whisper на шуме повторяет подсказку целиком или её кусок («Джарвис, Чадыр-Лунга»).
+    # Одно слово «Джарвис» — это живое обращение, его не трогаем.
+    return norm == prompt_norm or (len(norm.split()) >= 2 and f" {norm} " in f" {prompt_norm} ")
 
 
 def extract_wake_command(text: str) -> tuple[bool, str]:
@@ -223,7 +240,8 @@ class VoiceLoop:
 
     def __init__(self, assistant: "JarvisAssistant") -> None:
         self.assistant = assistant
-        self._audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=config.VOICE_AUDIO_QUEUE_MAXSIZE)
+        # Блок микрофона и флаг «в этот момент Джарвис говорил» (для перебивания)
+        self._audio_q: queue.Queue[tuple[np.ndarray, bool]] = queue.Queue(maxsize=config.VOICE_AUDIO_QUEUE_MAXSIZE)
         self._muted = threading.Event()
         self._mute_until = 0.0
         self._stop = threading.Event()
@@ -239,6 +257,11 @@ class VoiceLoop:
         self._recent_greetings: list[str] = []
         self._noise_floor = 0.001
         self._stt_backoff_sec = STT_ERROR_BACKOFF_START_SEC
+        self._voice_settings = VoiceSettings.load(config.VOICE_SETTINGS_PATH, config.EDGE_TTS_RATE)
+        self._thinking_stop: threading.Event | None = None
+        self._spoken = barge_in.SpokenMemory()
+        self._speech_levels = barge_in.SpeechLevelGate()
+        self._last_phrase_overlapped = False
 
     def _is_output_locked(self) -> bool:
         if self._muted.is_set():
@@ -265,20 +288,55 @@ class VoiceLoop:
             if self._tts_ready.is_set():
                 return
             try:
+                cache = None
+                if config.TTS_CACHE_DIR is not None:
+                    cache = PhraseCache(config.TTS_CACHE_DIR, max_files=config.TTS_CACHE_MAX_FILES)
+                    cache.prune()
+                local_voice = None
+                if config.TTS_LOCAL_FALLBACK:
+                    local_voice = WindowsSpeech.create(config.TTS_LOCAL_VOICE, config.EDGE_TTS_SAMPLE_RATE)
+                piper = None
+                if config.TTS_PIPER_VOICE:
+                    piper = PiperSpeech.create(config.TTS_PIPER_VOICE, config.EDGE_TTS_SAMPLE_RATE)
                 self._tts = EdgeTTSVoiceEngine(
                     voice=config.EDGE_TTS_VOICE,
-                    rate=config.EDGE_TTS_RATE,
+                    rate=self._voice_settings.rate,
                     pitch=config.EDGE_TTS_PITCH,
                     sample_rate=config.EDGE_TTS_SAMPLE_RATE,
                     on_playback_start=self._on_tts_start,
                     on_playback_end=self._on_tts_end,
+                    cache=cache,
+                    volume=self._voice_settings.volume_gain,
+                    local_voice=local_voice,
+                    piper=piper,
                 )
-                logger.info("Синтезатор речи активирован: %s.", self._tts.backend_name)
+                logger.info(
+                    "Синтезатор речи активирован: %s, скорость %s, громкость ×%.2f.",
+                    self._tts.backend_name,
+                    self._voice_settings.rate,
+                    self._voice_settings.volume_gain,
+                )
+                self._install_piper_if_missing(piper)
             except Exception as exc:
                 self._tts = None
                 logger.warning("Синтезатор edge-tts недоступен (%s: %s).", type(exc).__name__, exc)
             finally:
                 self._tts_ready.set()
+
+    def _install_piper_if_missing(self, piper: PiperSpeech | None) -> None:
+        """Первый запуск: голос Piper ещё не скачан — качаем в фоне и подключаем, когда готов."""
+        voice = config.TTS_PIPER_VOICE
+        if piper is not None or not voice or self._tts is None:
+            return
+        if not piper_tts.dependencies_available():
+            logger.warning(
+                "Голос Piper недоступен: не установлены пакеты sherpa-onnx и espeakng-loader "
+                "(pip install -r requirements.txt)."
+            )
+            return
+        if piper_tts.is_installed(voice):
+            return  # файлы есть, но не загрузились: причина уже в журнале
+        piper_tts.install_in_background(voice, config.EDGE_TTS_SAMPLE_RATE, on_ready=self._tts.attach_piper)
 
     def ensure_tts_initialized(self) -> None:
         if not self._tts_ready.is_set():
@@ -298,8 +356,10 @@ class VoiceLoop:
             return
         self._muted.set()
         if cleaned_sentence.lstrip().startswith(ERROR_REPLY_PREFIXES):
+            self._spoken.add(TTS_TECH_ERROR_PHRASE)
             self._tts.speak(TTS_TECH_ERROR_PHRASE)
             return
+        self._spoken.add(cleaned_sentence)
         self._tts.enqueue_segment(cleaned_sentence)
 
     def speak(self, text: str) -> None:
@@ -308,12 +368,72 @@ class VoiceLoop:
         safe_text = filter_reply_for_tts(text)
         if safe_text and self._tts is not None and not self._stop.is_set():
             self._muted.set()
+            self._spoken.add(safe_text)
             self._tts.speak(safe_text)
+
+    def _duck(self, on: bool) -> None:
+        """Приглушить Джарвиса, пока поверх его речи звучит голос, или вернуть громкость."""
+        if self._tts is not None:
+            self._tts.duck(config.VOICE_BARGE_IN_DUCK_GAIN if on else 1.0)
 
     def wait_until_spoken(self, timeout: float | None = 10.0) -> bool:
         if self._tts is None:
             return True
         return self._tts.wait_until_done(timeout=timeout)
+
+    def play_cue(self, name: str) -> None:
+        if config.VOICE_CUES_ENABLED and self._tts is not None and not self._stop.is_set():
+            self._tts.play_cue(name)
+
+    def _precache_phrases(self) -> None:
+        if self._tts is not None:
+            self._tts.precache(PRECACHE_PHRASES + (CODE_ON_SCREEN_PHRASE,))
+
+    def _start_thinking_cues(self) -> threading.Event:
+        """Сигнал «принял команду», а если ИИ думает долго — тихий «тик» каждые пару секунд.
+
+        Возвращает событие: set() останавливает тиканье (первое предложение ответа,
+        конец команды или голосовое подтверждение, во время которого слушаем микрофон).
+        """
+        stop = threading.Event()
+        if not config.VOICE_CUES_ENABLED or self._tts is None:
+            stop.set()
+            return stop
+        self.play_cue("ack")
+        self._thinking_stop = stop
+
+        def tick() -> None:
+            if stop.wait(config.VOICE_THINKING_CUE_AFTER_SEC):
+                return
+            while not stop.is_set() and not self._stop.is_set():
+                self.play_cue("thinking")
+                if stop.wait(config.VOICE_THINKING_CUE_EVERY_SEC):
+                    return
+
+        threading.Thread(target=tick, name="jarvis-thinking-cue", daemon=True).start()
+        return stop
+
+    def _stop_thinking_cues(self) -> None:
+        stop = self._thinking_stop
+        if stop is not None:
+            stop.set()
+
+    def _change_voice(self, action: str) -> str:
+        """«Говори быстрее», «тише» и т. п.: меняет голос сразу и запоминает настройку."""
+        settings = self._voice_settings
+        old_rate = settings.rate
+        changed, reply = settings.apply(action)
+        if changed and self._tts is not None:
+            self._tts.set_rate(settings.rate)
+            self._tts.set_volume(settings.volume_gain)
+            if not settings.save(config.VOICE_SETTINGS_PATH):
+                logger.warning("Не удалось сохранить настройки голоса в %s.", config.VOICE_SETTINGS_PATH)
+            logger.info("Голос: скорость %s, громкость ×%.2f.", settings.rate, settings.volume_gain)
+            if settings.rate != old_rate:
+                self._precache_phrases()  # готовые фразы — заново, уже с новой скоростью
+        logger.info("Джарвис > %s", reply)
+        self.speak(reply)
+        return reply
 
     def start(self) -> None:
         self._input_device, self._input_device_name = _select_input_device()
@@ -345,9 +465,10 @@ class VoiceLoop:
             self._tts.stop()
 
     def _on_audio(self, indata, frames, time_info, status) -> None:
-        if self._is_output_locked():
+        speaking = self._is_output_locked()
+        if speaking and not config.VOICE_BARGE_IN:
             return
-        chunk = indata[:, 0].copy()
+        chunk = (indata[:, 0].copy(), speaking)
         try:
             self._audio_q.put_nowait(chunk)
         except queue.Full:
@@ -368,10 +489,14 @@ class VoiceLoop:
                 return
 
     def _next_block(self, timeout: float = 0.5) -> np.ndarray | None:
+        return self._next_tagged_block(timeout)[0]
+
+    def _next_tagged_block(self, timeout: float = 0.5) -> tuple[np.ndarray | None, bool]:
+        """Блок микрофона и признак «записан, пока Джарвис говорил»."""
         try:
             return self._audio_q.get(timeout=timeout)
         except queue.Empty:
-            return None
+            return None, False
 
     def _calibrate(self) -> float:
         logger.info("Калибрую сенсоры микрофона, секунду тишины, сэр...")
@@ -398,44 +523,64 @@ class VoiceLoop:
         noise = float(np.percentile(levels, 45))
         return min(noise, MAX_NOISE_FLOOR)
 
-    def _record_phrase(self, deadline: float | None = None) -> np.ndarray | None:
+    def _record_phrase(self, deadline: float | None = None, barge_in: bool = False) -> np.ndarray | None:
+        """Ждёт начала фразы и записывает её до паузы.
+
+        barge_in=True — слушать и пока Джарвис говорит: порог тогда выше уровня эха,
+        Джарвис на время фразы приглушается, а self._last_phrase_overlapped = True
+        сообщает, что фраза прозвучала поверх его речи.
+        """
+        self._last_phrase_overlapped = False
         pre_roll: collections.deque[np.ndarray] = collections.deque(
             maxlen=max(1, int(PRE_ROLL_SEC / FRAME_SEC))
         )
         loud_run = 0
+        overlapped = False
 
         while not self._stop.is_set():
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return np.zeros(0, dtype=np.float32)
-                block = self._next_block(timeout=min(0.2, max(0.02, rem)))
+                block, during_speech = self._next_tagged_block(timeout=min(0.2, max(0.02, rem)))
             else:
-                block = self._next_block()
-            if block is None or self._is_output_locked():
-                if self._is_output_locked():
-                    pre_roll.clear()
-                    loud_run = 0
+                block, during_speech = self._next_tagged_block()
+            speaking = during_speech or self._is_output_locked()
+            if speaking and not barge_in:
+                pre_roll.clear()
+                loud_run = 0
+                continue
+            if block is None:
                 continue
 
             rms = float(np.sqrt(np.mean(block ** 2)))
             noise_est = min(self._noise_floor, MAX_NOISE_FLOOR)
             start_threshold = max(noise_est * 4.5, START_MIN_THRESHOLD)
+            blocks_needed = START_BLOCKS
+            if speaking:
+                start_threshold = self._speech_levels.start_threshold(start_threshold)
+                blocks_needed = BARGE_IN_START_BLOCKS
             pre_roll.append(block)
 
             if rms > start_threshold:
                 loud_run += 1
-                if loud_run >= START_BLOCKS:
+                if loud_run >= blocks_needed:
+                    overlapped = speaking
                     break
             else:
                 loud_run = 0
-                self._noise_floor = min(MAX_NOISE_FLOOR, self._noise_floor * 0.990 + rms * 0.010)
+                if speaking:
+                    self._speech_levels.observe(rms)
+                else:
+                    self._noise_floor = min(MAX_NOISE_FLOOR, self._noise_floor * 0.990 + rms * 0.010)
         else:
             return None
 
+        if overlapped:
+            self._duck(True)
         frames = list(pre_roll)
         silence_blocks_needed = max(1, int(END_SILENCE_SEC / FRAME_SEC))
-        max_blocks = max(1, int(MAX_PHRASE_SEC / FRAME_SEC))
+        max_blocks = max(1, int((BARGE_IN_MAX_PHRASE_SEC if overlapped else MAX_PHRASE_SEC) / FRAME_SEC))
         silent = 0
         speech_blocks = loud_run
         max_peak = max((float(np.max(np.abs(f))) for f in frames), default=0.0)
@@ -445,10 +590,11 @@ class VoiceLoop:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
-                block = self._next_block(timeout=min(0.2, max(0.02, rem)))
+                block, during_speech = self._next_tagged_block(timeout=min(0.2, max(0.02, rem)))
             else:
-                block = self._next_block()
-            if self._is_output_locked():
+                block, during_speech = self._next_tagged_block()
+            speaking = during_speech or self._is_output_locked()
+            if speaking and not barge_in:
                 return np.zeros(0, dtype=np.float32)
             if block is None:
                 continue
@@ -457,15 +603,20 @@ class VoiceLoop:
             rms = float(np.sqrt(np.mean(block ** 2)))
             max_peak = max(max_peak, float(np.max(np.abs(block))))
             keep_threshold = max(min(self._noise_floor, MAX_NOISE_FLOOR) * 2.3, MIN_THRESHOLD)
+            if speaking:
+                overlapped = True
+                keep_threshold = self._speech_levels.keep_threshold(keep_threshold)
             if rms > keep_threshold:
                 speech_blocks += 1
                 silent = max(0, silent - 2) if silent > 3 else 0
             else:
                 silent += 1
-                self._noise_floor = min(MAX_NOISE_FLOOR, self._noise_floor * 0.995 + rms * 0.005)
+                if not speaking:
+                    self._noise_floor = min(MAX_NOISE_FLOOR, self._noise_floor * 0.995 + rms * 0.005)
             if silent >= silence_blocks_needed:
                 break
 
+        self._last_phrase_overlapped = overlapped
         if speech_blocks < MIN_SPEECH_BLOCKS:
             return np.zeros(0, dtype=np.float32)
 
@@ -643,22 +794,32 @@ class VoiceLoop:
         if not effective_command:
             return self._speak_random_reply(WAKE_REPLIES)
 
-        quick = quick_replies_for(normalize_phrase(effective_command))
+        effective_norm = normalize_phrase(effective_command)
+        voice_action = parse_voice_command(effective_norm)
+        if voice_action is not None:
+            return self._change_voice(voice_action)
+
+        quick = quick_replies_for(effective_norm)
         if quick is not None:
             return self._speak_random_reply(quick)
 
         started = time.monotonic()
         first_sentence_logged = False
+        thinking = self._start_thinking_cues()
 
         def on_sentence(sentence: str) -> None:
             nonlocal first_sentence_logged
+            thinking.set()
             if config.VOICE_TIMING_LOGS and not first_sentence_logged:
                 first_sentence_logged = True
                 logger.info("[тайминг] первое предложение ответа от ИИ через %d мс", (time.monotonic() - started) * 1000)
             self.speak_sentence(sentence)
 
         stream_buf = SentenceStreamBuffer(on_sentence)
-        reply = self._execute_assistant_command(effective_command, on_token=stream_buf.push)
+        try:
+            reply = self._execute_assistant_command(effective_command, on_token=stream_buf.push)
+        finally:
+            thinking.set()
         stream_buf.flush()
 
         if reply and reply.lstrip().startswith(ERROR_REPLY_PREFIXES):
@@ -684,6 +845,7 @@ class VoiceLoop:
         if self._tts is None or self._stop.is_set():
             return False
 
+        self._stop_thinking_cues()  # пока ждём «да/нет», тиканье мешало бы микрофону
         self.speak(f"Подтверди выполнение: {action_desc}.")
         self.wait_until_spoken(timeout=6.0)
 
@@ -717,28 +879,80 @@ class VoiceLoop:
             break
 
         if not self._stop.is_set():
-            self.speak("Операция отменена.")
+            self.play_cue("cancel")
+            self.speak(CANCELLED_PHRASE)
             self.wait_until_spoken(timeout=4.0)
         return False
+
+    @staticmethod
+    def _command_after_wake(text: str) -> str:
+        """Команда после «Джарвис» в фразе-перебивке: «…градусов. Джарвис, а завтра?» -> «а завтра?»."""
+        match = WAKE_RE.search(text or "")
+        if match is not None:
+            tail = text[match.end():].strip(" ,.!?—-")
+            if tail:
+                return re.sub(r"\s+", " ", tail)
+        return extract_wake_command(text)[1]
+
+    def _handle_overlapped_phrase(self, text: str) -> str | None:
+        """Фраза прозвучала, пока Джарвис говорил (перебивание).
+
+        Возвращает статус, если фраза обработана здесь, или None — разобрать её как обычно.
+        """
+        spoken = self._spoken.words()
+        still_speaking = self._tts is not None and self._tts.has_pending
+        if not still_speaking:
+            # Джарвис договорил, пока звучала фраза: это обычная фраза в окне после ответа,
+            # только своё эхо и «стоп» (останавливать уже нечего) пропускаем.
+            if barge_in.looks_like_echo(text, spoken):
+                logger.info("(эхо собственного голоса, пропускаю) %s", text)
+                return "ignored"
+            if barge_in.is_stop_phrase(extract_wake_command(text)[1]):
+                logger.info("Вы > %s (Джарвис уже замолчал)", text)
+                return "ignored"
+            return None
+
+        decision = barge_in.decide(text, spoken, extract_wake_command)
+        if decision.action == "ignore":
+            logger.info("(не перебиваю: %s) %s", decision.reason, text)
+            return "ignored"
+        logger.info("Вы (перебили) > %s", text)
+        self.interrupt()
+        if decision.action == "stop":
+            self._active_until = time.monotonic() + FOLLOWUP_SEC
+            return "stopped"
+        return self.process_command_text(self._command_after_wake(text), addressed_by_name=True)
 
     def _run(self) -> None:
         try:
             self._init_tts()
             self._noise_floor = self._calibrate()
             self.play_startup_greeting(wait=True)
+            self._precache_phrases()
             logger.info("Голосовой интерфейс онлайн. Можете говорить прямо сейчас, сэр.")
 
             while not self._stop.is_set() and not getattr(self.assistant, "should_exit", False):
                 try:
-                    audio = self._record_phrase()
+                    audio = self._record_phrase(barge_in=config.VOICE_BARGE_IN)
                     if audio is None:
                         break
-                    if audio.size == 0 or self._is_output_locked():
-                        continue
+                    overlapped = self._last_phrase_overlapped
+                    try:
+                        if audio.size == 0 or (self._is_output_locked() and not overlapped):
+                            continue
 
-                    text = self._transcribe_safely(audio, "Распознавание речи")
-                    if not text:
-                        continue
+                        text = self._transcribe_safely(audio, "Распознавание речи")
+                        if not text:
+                            continue
+
+                        if overlapped:
+                            status = self._handle_overlapped_phrase(text)
+                            if status == "exit":
+                                break
+                            if status is not None:
+                                continue
+                    finally:
+                        self._duck(False)
 
                     addressed, command = extract_wake_command(text)
                     if not addressed and time.monotonic() >= self._active_until:

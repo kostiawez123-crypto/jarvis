@@ -85,7 +85,7 @@ class JarvisAssistant:
         try:
             get_ai_client()
             self.ai_ready = True
-            logger.info("%s, все системы калиброваны. Джарвис к вашим услугам, сэр.", self.data["name"])
+            logger.info("Сэр, все системы калиброваны. Джарвис к вашим услугам.")
         except Exception as exc:
             self.ai_ready = False
             safe_err = redact_secrets(str(exc))

@@ -42,6 +42,7 @@ from tts_cache import PhraseCache
 from voice_engine import CODE_ON_SCREEN_PHRASE, SentenceStreamBuffer, VoiceEngine
 from voice_settings import VoiceSettings, parse_voice_command
 import local_stt
+import mic_cleanup
 import piper_tts
 import vad
 from piper_tts import PiperSpeech
@@ -314,6 +315,8 @@ class VoiceLoop:
         self._mic_enabled = threading.Event()
         self._mic_enabled.set()
         self._unsubscribe_timers: Callable[[], None] | None = None
+        # Эхоподавление и шумоподавление микрофона (mic_cleanup.py); None — звук идёт как есть
+        self._cleaner: mic_cleanup.MicCleaner | None = None
 
     def _is_output_locked(self) -> bool:
         if self._muted.is_set():
@@ -368,6 +371,7 @@ class VoiceLoop:
                     self._voice_settings.volume_gain,
                 )
                 self._install_piper_if_missing(piper)
+                self._connect_cleaner_to_tts()
                 health.report(SPEECH, True, self._tts.backend_name)
             except Exception as exc:
                 self._tts = None
@@ -507,6 +511,35 @@ class VoiceLoop:
         events.activity.set_exclusive("mic", enabled)
         logger.info("Микрофон %s.", "включён" if enabled else "выключен")
 
+    def _init_cleaner(self) -> None:
+        """Эхоподавление и шумоподавление (config.VOICE_ECHO_CANCELLATION / VOICE_NOISE_SUPPRESSION)."""
+        self._cleaner = mic_cleanup.create(
+            STT_SAMPLE_RATE,
+            config.TTS_SAMPLE_RATE,
+            echo_cancellation=config.VOICE_ECHO_CANCELLATION,
+            noise_suppression=config.VOICE_NOISE_SUPPRESSION,
+        )
+        if self._cleaner is not None:
+            logger.info("Микрофон очищается: %s (WebRTC).", self._cleaner.description)
+        self._connect_cleaner_to_tts()
+
+    def _connect_cleaner_to_tts(self) -> None:
+        """Голос Джарвиса уходит в эхоподавление прямо перед выводом в колонки."""
+        cleaner, tts = self._cleaner, self._tts
+        if cleaner is not None and cleaner.echo_cancellation and tts is not None:
+            tts.set_playback_listener(cleaner.push_playback)
+
+    def _set_echo_delay(self) -> None:
+        """Подсказка эхоподавлению: задержка ввода микрофона плюс вывода в колонки (дальше оно уточнит само)."""
+        if self._cleaner is None or self._stream is None:
+            return
+        try:
+            output = sd.query_devices(kind="output")
+            delay = float(self._stream.latency) + float(output["default_high_output_latency"])
+        except Exception:
+            delay = mic_cleanup.DEFAULT_DELAY_MS / 1000.0
+        self._cleaner.set_delay(delay)
+
     def _init_vad(self) -> None:
         """Нейросеть Silero, отличающая речь от шума (config.VOICE_VAD). Модель при первом запуске качается в фоне."""
         if not config.VOICE_VAD:
@@ -580,6 +613,8 @@ class VoiceLoop:
 
     def start(self) -> None:
         self._input_device, self._input_device_name = _select_input_device()
+        if self._cleaner is None:
+            self._init_cleaner()
         self._stream = sd.InputStream(
             device=self._input_device,
             samplerate=STT_SAMPLE_RATE,
@@ -588,6 +623,7 @@ class VoiceLoop:
             blocksize=FRAME_SAMPLES,
             callback=self._on_audio,
         )
+        self._set_echo_delay()
         self._stream.start()
         self._stream_started_at = time.monotonic()
         register_hitl_handler(self.request_voice_confirmation)
@@ -618,9 +654,11 @@ class VoiceLoop:
         if not self._mic_enabled.is_set():
             return
         speaking = self._is_output_locked()
+        cleaner = self._cleaner
+        block = cleaner.process(indata[:, 0]) if cleaner is not None else indata[:, 0].copy()
         if speaking and not config.VOICE_BARGE_IN:
             return
-        chunk = (indata[:, 0].copy(), speaking)
+        chunk = (block, speaking)
         try:
             self._audio_q.put_nowait(chunk)
         except queue.Full:
@@ -721,6 +759,10 @@ class VoiceLoop:
             rms = float(np.sqrt(np.mean(block ** 2)))
             heard = self._vad_heard(block) if use_vad else True
             noise_est = min(self._noise_floor, MAX_NOISE_FLOOR)
+            if speaking:
+                self._speech_levels.note(rms)
+            else:
+                self._log_echo_report(noise_est)
             start_threshold = self._start_threshold(noise_est, use_vad and not speaking)
             blocks_needed = START_BLOCKS
             if speaking:
@@ -820,6 +862,24 @@ class VoiceLoop:
         if float(np.sqrt(np.mean(audio ** 2))) < MIN_THRESHOLD:
             return np.zeros(0, dtype=np.float32)
         return audio
+
+    def _log_echo_report(self, noise: float) -> None:
+        """После ответа: насколько громко было эхо Джарвиса и каким громким нужно было быть, чтобы перебить."""
+        report = self._speech_levels.take_report(self._start_threshold(noise, False))
+        if report is None or not config.VOICE_TIMING_LOGS:
+            return
+        echo, threshold, loudest = report
+        cleaner = self._cleaner
+        cleaning = cleaner.description if cleaner is not None and cleaner.active else "без очистки звука"
+        logger.info(
+            "[перебивание] эхо Джарвиса в микрофоне %.4f, чтобы перебить, голос громче %.4f "
+            "(%d блоков подряд); самый громкий звук за ответ %.4f; %s",
+            echo,
+            threshold,
+            BARGE_IN_START_BLOCKS,
+            loudest,
+            cleaning,
+        )
 
     @staticmethod
     def _start_threshold(noise: float, with_vad: bool) -> float:

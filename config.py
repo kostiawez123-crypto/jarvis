@@ -94,6 +94,12 @@ VOICE_VAD: bool = True
 # 0..1: выше — строже (меньше ложных срабатываний на шум, но тихую речь издалека можно пропустить)
 VAD_THRESHOLD: float = 0.5
 VAD_MODELS_DIR: Path = Path(os.environ.get("LOCALAPPDATA") or BASE_DIR) / "Jarvis" / "vad"
+# Очистка звука микрофона (mic_cleanup.py) модулем WebRTC из пакета livekit (pip install livekit).
+# Эхоподавление вычитает из микрофона голос самого Джарвиса из колонок: перебивать его можно
+# без наушников и обычным голосом, а его слова не попадают в распознавание. Шумоподавление
+# убирает ровный шум (вентилятор, гул, шипение). Без пакета livekit звук идёт как раньше.
+VOICE_ECHO_CANCELLATION: bool = True
+VOICE_NOISE_SUPPRESSION: bool = True
 # Писать в лог время распознавания, первого звука и пауз между фразами
 VOICE_TIMING_LOGS: bool = True
 

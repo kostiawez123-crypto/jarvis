@@ -1,4 +1,4 @@
-"""Тесты очереди озвучки с поддельными колонками и поддельным edge-tts (без сети и звука)."""
+"""Тесты очереди озвучки с поддельными колонками и поддельными голосами (без звука)."""
 
 import threading
 import time
@@ -24,6 +24,10 @@ class FakeStream:
     def start(self):
         pass
 
+    @property
+    def active(self):
+        return not (self.aborted or self.closed)
+
     def write(self, block):
         if self.aborted:
             raise RuntimeError("stream aborted")
@@ -45,6 +49,7 @@ def engine(monkeypatch):
     FakeStream.opened = 0
     FakeStream.instances = []
     monkeypatch.setattr(voice_engine.sd, "OutputStream", FakeStream)
+    monkeypatch.setattr(voice_engine, "STREAM_IDLE_CLOSE_SEC", 0.3)
 
     state = {"active": 0, "max_active": 0}
     lock = threading.Lock()
@@ -61,10 +66,10 @@ def engine(monkeypatch):
         # Длина «звука» кодирует номер фразы, чтобы проверить порядок воспроизведения
         return np.full(1000 + len(text), 0.1, dtype=np.float32)
 
-    monkeypatch.setattr(voice_engine.EdgeTTSVoiceEngine, "_synthesize_pcm", fake_synth)
+    monkeypatch.setattr(voice_engine.VoiceEngine, "_synthesize_pcm", fake_synth)
 
     events = {"start": 0, "end": 0}
-    eng = voice_engine.EdgeTTSVoiceEngine(
+    eng = voice_engine.VoiceEngine(
         on_playback_start=lambda: events.__setitem__("start", events["start"] + 1),
         on_playback_end=lambda: events.__setitem__("end", events["end"] + 1),
     )
@@ -97,8 +102,49 @@ def test_sentences_are_synthesized_in_parallel_and_played_in_order(engine):
     assert engine.test_state["max_active"] > 1, "синтез должен идти параллельно"
     assert FakeStream.opened == 1, "все фразы одного ответа играются через одно устройство"
     assert _played_lengths(FakeStream.instances[0]) == [1000 + len(t) for t in texts]
-    assert FakeStream.instances[0].closed
     assert engine.test_events == {"start": 1, "end": 1}
+    _wait_for(lambda: FakeStream.instances[0].closed, 2)  # устройство освобождается после паузы
+
+
+def _wait_for(cond, timeout):
+    deadline = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < deadline, "не дождались"
+        time.sleep(0.02)
+
+
+def test_device_stays_open_while_answer_is_still_being_written(engine):
+    # ИИ прислал первое предложение, оно доиграло, следующее пришло чуть позже
+    engine.enqueue_segment("первое предложение")
+    assert engine.wait_until_done(timeout=5)
+    engine.enqueue_segment("второе предложение")
+    assert engine.wait_until_done(timeout=5)
+    assert FakeStream.opened == 1, "звуковая карта не переоткрывается посреди ответа"
+    assert not FakeStream.instances[0].closed
+
+    _wait_for(lambda: FakeStream.instances[0].closed, 2)
+    engine.enqueue_segment("новый ответ")
+    assert engine.wait_until_done(timeout=5)
+    assert FakeStream.opened == 2
+
+
+def test_device_is_opened_while_first_sentence_is_synthesized(engine):
+    engine.enqueue_segment("первое предложение")
+    _wait_for(lambda: FakeStream.opened == 1, 1)
+    assert engine.test_state["active"] == 1, "устройство открыто ещё до готовности звука"
+    assert engine.wait_until_done(timeout=5)
+
+
+def test_interrupt_while_device_waits_reopens_it(engine):
+    engine.enqueue_segment("первое предложение")
+    assert engine.wait_until_done(timeout=5)
+    engine.interrupt()
+    assert FakeStream.instances[0].aborted
+
+    engine.enqueue_segment("после прерывания")
+    assert engine.wait_until_done(timeout=5)
+    assert FakeStream.opened == 2
+    assert _played_lengths(FakeStream.instances[1]) == [1000 + len("после прерывания")]
 
 
 def test_interrupt_drops_queued_sentences(engine):
@@ -144,65 +190,20 @@ def test_loud_volume_never_clips(engine):
     assert peak <= 0.98 + 1e-6
 
 
-@pytest.fixture
-def cached_engine(monkeypatch, tmp_path):
-    """Движок с настоящим кэшем на диске и поддельным edge-tts, считающим запросы."""
-    FakeStream.opened = 0
-    FakeStream.instances = []
-    monkeypatch.setattr(voice_engine.sd, "OutputStream", FakeStream)
-    calls: list[tuple[str, str]] = []
+class FakePiper:
+    name = "Piper (fake)"
+    voice = "fake"
 
-    async def fake_fetch(self, text, rate, expected_gen=None):
-        calls.append((text, rate))
-        return b"mp3", True
+    def __init__(self):
+        self.calls: list[tuple[str, int]] = []
 
-    monkeypatch.setattr(voice_engine.EdgeTTSVoiceEngine, "_fetch_mp3_async", fake_fetch)
-    monkeypatch.setattr(
-        voice_engine.EdgeTTSVoiceEngine,
-        "_decode_mp3_to_pcm",
-        lambda self, data: np.full(2400, 0.1, dtype=np.float32),
-    )
-    eng = voice_engine.EdgeTTSVoiceEngine(cache=voice_engine.PhraseCache(tmp_path))
-    eng.fetch_calls = calls
-    yield eng
-    eng.stop()
+    def synthesize(self, text, rate_pct=0):
+        self.calls.append((text, rate_pct))
+        return np.full(2400, 0.1, dtype=np.float32)
 
+    def close(self):
+        pass
 
-def test_cached_phrase_is_not_downloaded_twice(cached_engine):
-    cached_engine.speak("Слушаю вас.")
-    assert cached_engine.wait_until_done(timeout=5)
-    cached_engine.speak("Слушаю вас.")
-    assert cached_engine.wait_until_done(timeout=5)
-    assert cached_engine.fetch_calls == [("Слушаю вас.", "+5%")]
-
-    cached_engine.set_rate("+15%")  # новая скорость — фраза озвучивается заново
-    cached_engine.speak("Слушаю вас.")
-    assert cached_engine.wait_until_done(timeout=5)
-    assert cached_engine.fetch_calls[-1] == ("Слушаю вас.", "+15%")
-
-
-def test_long_answers_are_not_cached(cached_engine):
-    long_text = "Это длинный ответ ИИ, " * 10
-    cached_engine.enqueue_segment(long_text)
-    cached_engine.enqueue_segment(long_text)
-    assert cached_engine.wait_until_done(timeout=5)
-    assert len(cached_engine.fetch_calls) == 2
-
-
-def test_precache_prepares_phrases_in_background(cached_engine):
-    cached_engine.precache(["Да, слушаю.", "Рад помочь."])
-    deadline = time.monotonic() + 3
-    while len(cached_engine.fetch_calls) < 2 and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert sorted(t for t, _ in cached_engine.fetch_calls) == ["Да, слушаю.", "Рад помочь."]
-
-    cached_engine.speak("Да, слушаю.")
-    assert cached_engine.wait_until_done(timeout=5)
-    assert len(cached_engine.fetch_calls) == 2  # прозвучало из кэша
-    assert FakeStream.opened == 1
-
-
-# --- Запасной голос Windows, когда edge-tts не отвечает ----------------------
 
 class FakeLocalVoice:
     voice_name = "Fake Pavel"
@@ -219,57 +220,66 @@ class FakeLocalVoice:
 
 
 @pytest.fixture
-def fallback_engine(monkeypatch):
+def cached_engine(monkeypatch, tmp_path):
+    """Движок с настоящим кэшем на диске и поддельным Piper, считающим фразы."""
     FakeStream.opened = 0
     FakeStream.instances = []
     monkeypatch.setattr(voice_engine.sd, "OutputStream", FakeStream)
-    monkeypatch.setattr(voice_engine, "EDGE_TTS_RETRY_AFTER_SEC", 0.3)
-    state = {"edge_ok": False, "fetches": 0}
-
-    async def fake_fetch(self, text, rate, expected_gen=None):
-        state["fetches"] += 1
-        if not state["edge_ok"]:
-            raise voice_engine.EdgeTTSUnavailable("нет звука за 3 с")
-        return b"mp3", True
-
-    monkeypatch.setattr(voice_engine.EdgeTTSVoiceEngine, "_fetch_mp3_async", fake_fetch)
-    monkeypatch.setattr(
-        voice_engine.EdgeTTSVoiceEngine,
-        "_decode_mp3_to_pcm",
-        lambda self, data: np.full(2400, 0.1, dtype=np.float32),
-    )
-    local = FakeLocalVoice()
-    eng = voice_engine.EdgeTTSVoiceEngine(local_voice=local)
-    eng.local = local
-    eng.state = state
+    piper = FakePiper()
+    eng = voice_engine.VoiceEngine(cache=voice_engine.PhraseCache(tmp_path), piper=piper)
+    eng.synth_calls = piper.calls
     yield eng
     eng.stop()
 
 
-def test_edge_failure_switches_to_windows_voice_without_retrying(fallback_engine):
-    fallback_engine.speak("Первая фраза. Вторая фраза ответа, она подлиннее первой.")
-    assert fallback_engine.wait_until_done(timeout=5)
-    assert len(fallback_engine.local.calls) == 2, "обе фразы прозвучали запасным голосом"
-    assert fallback_engine.state["fetches"] <= 2, "после сбоя edge-tts не дёргаем его на каждую фразу"
-    assert fallback_engine.local.calls[0][1] == 5, "скорость +5% передаётся запасному голосу"
-    assert "Fake Pavel" in fallback_engine.backend_name
+def test_cached_phrase_is_not_synthesized_twice(cached_engine):
+    cached_engine.speak("Слушаю вас.")
+    assert cached_engine.wait_until_done(timeout=5)
+    cached_engine.speak("Слушаю вас.")
+    assert cached_engine.wait_until_done(timeout=5)
+    assert cached_engine.synth_calls == [("Слушаю вас.", 5)]
+
+    cached_engine.set_rate("+15%")  # новая скорость — фраза озвучивается заново
+    cached_engine.speak("Слушаю вас.")
+    assert cached_engine.wait_until_done(timeout=5)
+    assert cached_engine.synth_calls[-1] == ("Слушаю вас.", 15)
 
 
-def test_edge_comes_back_after_background_check(fallback_engine):
-    fallback_engine.speak("Проверка.")
-    assert fallback_engine.wait_until_done(timeout=5)
-    fallback_engine.state["edge_ok"] = True
-    time.sleep(0.35)  # прошло EDGE_TTS_RETRY_AFTER_SEC
-    assert fallback_engine._edge_usable() is False  # запускает фоновую проверку, пока говорим локально
+def test_long_answers_are_not_cached(cached_engine):
+    long_text = "Это длинный ответ ИИ, " * 10
+    cached_engine.enqueue_segment(long_text)
+    cached_engine.enqueue_segment(long_text)
+    assert cached_engine.wait_until_done(timeout=5)
+    assert len(cached_engine.synth_calls) == 2
+
+
+def test_precache_prepares_phrases_in_background(cached_engine):
+    cached_engine.precache(["Да, слушаю.", "Рад помочь."])
     deadline = time.monotonic() + 3
-    while not fallback_engine._edge_usable() and time.monotonic() < deadline:
+    while len(cached_engine.synth_calls) < 2 and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert fallback_engine._edge_usable()
+    assert sorted(t for t, _ in cached_engine.synth_calls) == ["Да, слушаю.", "Рад помочь."]
 
-    local_before = len(fallback_engine.local.calls)
-    fallback_engine.speak("Снова основной голос.")
-    assert fallback_engine.wait_until_done(timeout=5)
-    assert len(fallback_engine.local.calls) == local_before
+    cached_engine.speak("Да, слушаю.")
+    assert cached_engine.wait_until_done(timeout=5)
+    assert len(cached_engine.synth_calls) == 2  # прозвучало из кэша
+    assert FakeStream.opened == 1
+
+
+def test_windows_voice_speaks_until_piper_is_ready_and_is_not_cached(monkeypatch, tmp_path):
+    monkeypatch.setattr(voice_engine.sd, "OutputStream", FakeStream)
+    local = FakeLocalVoice()
+    eng = voice_engine.VoiceEngine(cache=voice_engine.PhraseCache(tmp_path), local_voice=local)
+    try:
+        assert eng.backend_name == "голос Windows (Fake Pavel)"
+        eng.precache(["Да, слушаю."])  # без Piper готовить в кэш нечего
+        eng.speak("Да, слушаю.")
+        assert eng.wait_until_done(timeout=5)
+        eng.speak("Да, слушаю.")
+        assert eng.wait_until_done(timeout=5)
+        assert local.calls == [("Да, слушаю.", 5), ("Да, слушаю.", 5)]
+    finally:
+        eng.stop()
 
 
 def test_rate_pct_parsing():

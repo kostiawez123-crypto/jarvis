@@ -120,6 +120,8 @@ def loop(monkeypatch):
     vl._noise_floor = 0.0007
     monkeypatch.setattr(vl, "speak", lambda text: None)
     monkeypatch.setattr(vl, "play_cue", lambda name: None)
+    vl.warm_ups = []
+    monkeypatch.setattr(voice, "warm_up_connection", lambda: vl.warm_ups.append(1))
     return vl
 
 
@@ -135,6 +137,7 @@ def test_voice_over_speech_is_recorded_and_ducks(loop):
     assert audio is not None and audio.size > 0
     assert loop._last_phrase_overlapped
     assert loop._tts.ducks == [voice.config.VOICE_BARGE_IN_DUCK_GAIN]
+    assert loop.warm_ups == [1], "соединение с Groq прогревается, как только началась фраза"
 
 
 def test_echo_alone_is_not_recorded(loop):
@@ -142,6 +145,7 @@ def test_echo_alone_is_not_recorded(loop):
     audio = loop._record_phrase(deadline=voice.time.monotonic() + 0.5, barge_in=True)
     assert audio is not None and audio.size == 0
     assert loop._tts.ducks == []
+    assert loop.warm_ups == [], "на эхо и тишину соединение не трогаем"
 
 
 def test_without_barge_in_speech_time_is_ignored(loop):

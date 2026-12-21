@@ -31,7 +31,7 @@ def test_unknown_cue_is_an_error():
 # --- Кэш фраз ---------------------------------------------------------------
 
 def test_cache_roundtrip_survives_restart(tmp_path):
-    key = PhraseCache.make_key("Да, слушаю.", "ru-RU-DmitryNeural", "+5%", "-2Hz", SR)
+    key = PhraseCache.make_key("Да, слушаю.", "piper:ru_RU-ruslan-medium", "+5%", SR)
     pcm = np.linspace(-0.5, 0.5, 2400, dtype=np.float32)
     PhraseCache(tmp_path).put(key, pcm)
 
@@ -41,10 +41,10 @@ def test_cache_roundtrip_survives_restart(tmp_path):
 
 
 def test_cache_key_depends_on_voice_settings():
-    base = PhraseCache.make_key("Да, слушаю.", "voice", "+5%", "-2Hz", SR)
-    assert base != PhraseCache.make_key("Да, слушаю.", "voice", "+15%", "-2Hz", SR)
-    assert base != PhraseCache.make_key("Слушаю вас.", "voice", "+5%", "-2Hz", SR)
-    assert base == PhraseCache.make_key("Да, слушаю. ", "voice", "+5%", "-2Hz", SR)
+    base = PhraseCache.make_key("Да, слушаю.", "voice", "+5%", SR)
+    assert base != PhraseCache.make_key("Да, слушаю.", "voice", "+15%", SR)
+    assert base != PhraseCache.make_key("Слушаю вас.", "voice", "+5%", SR)
+    assert base == PhraseCache.make_key("Да, слушаю. ", "voice", "+5%", SR)
 
 
 def test_cache_accepts_only_short_phrases(tmp_path):

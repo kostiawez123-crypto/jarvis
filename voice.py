@@ -21,7 +21,7 @@ import barge_in
 import config
 import events
 from health import MIC, SPEECH, health
-from brain import EXIT_COMMANDS, get_ai_client
+from brain import EXIT_COMMANDS, get_ai_client, warm_up_connection
 from logger import get_logger
 from security import hitl_channel_context, register_hitl_handler
 from speech_phrases import (
@@ -39,10 +39,9 @@ from speech_phrases import (
     strip_leading_greeting,
 )
 from tts_cache import PhraseCache
-from voice_engine import CODE_ON_SCREEN_PHRASE, EdgeTTSVoiceEngine, SentenceStreamBuffer
+from voice_engine import CODE_ON_SCREEN_PHRASE, SentenceStreamBuffer, VoiceEngine
 from voice_settings import VoiceSettings, parse_voice_command
 import piper_tts
-import wake_word
 from piper_tts import PiperSpeech
 from windows_tts import WindowsSpeech
 
@@ -239,7 +238,7 @@ def _select_input_device() -> tuple[int | None, str]:
 
 
 class VoiceLoop:
-    """Голосовой цикл Джарвиса (Half-Duplex): VAD, Whisper STT и нейросетевой синтез edge-tts."""
+    """Голосовой цикл Джарвиса (Half-Duplex): VAD, Whisper STT и синтез речи Piper."""
 
     def __init__(self, assistant: "JarvisAssistant") -> None:
         self.assistant = assistant
@@ -254,13 +253,13 @@ class VoiceLoop:
         self._input_device: int | None = None
         self._input_device_name = "Микрофон по умолчанию"
         self._stream_started_at = 0.0
-        self._tts: EdgeTTSVoiceEngine | None = None
+        self._tts: VoiceEngine | None = None
         self._tts_lock = threading.Lock()
         self._tts_ready = threading.Event()
         self._recent_greetings: list[str] = []
         self._noise_floor = 0.001
         self._stt_backoff_sec = STT_ERROR_BACKOFF_START_SEC
-        self._voice_settings = VoiceSettings.load(config.VOICE_SETTINGS_PATH, config.EDGE_TTS_RATE)
+        self._voice_settings = VoiceSettings.load(config.VOICE_SETTINGS_PATH, config.TTS_RATE)
         self._thinking_stop: threading.Event | None = None
         self._spoken = barge_in.SpokenMemory()
         self._speech_levels = barge_in.SpeechLevelGate()
@@ -268,7 +267,6 @@ class VoiceLoop:
         self._mic_enabled = threading.Event()
         self._mic_enabled.set()
         self._unsubscribe_timers: Callable[[], None] | None = None
-        self._wake_detector: wake_word.WakeWordDetector | None = None
 
     def _is_output_locked(self) -> bool:
         if self._muted.is_set():
@@ -302,15 +300,13 @@ class VoiceLoop:
                     cache.prune()
                 local_voice = None
                 if config.TTS_LOCAL_FALLBACK:
-                    local_voice = WindowsSpeech.create(config.TTS_LOCAL_VOICE, config.EDGE_TTS_SAMPLE_RATE)
+                    local_voice = WindowsSpeech.create(config.TTS_LOCAL_VOICE, config.TTS_SAMPLE_RATE)
                 piper = None
                 if config.TTS_PIPER_VOICE:
-                    piper = PiperSpeech.create(config.TTS_PIPER_VOICE, config.EDGE_TTS_SAMPLE_RATE)
-                self._tts = EdgeTTSVoiceEngine(
-                    voice=config.EDGE_TTS_VOICE,
+                    piper = PiperSpeech.create(config.TTS_PIPER_VOICE, config.TTS_SAMPLE_RATE)
+                self._tts = VoiceEngine(
                     rate=self._voice_settings.rate,
-                    pitch=config.EDGE_TTS_PITCH,
-                    sample_rate=config.EDGE_TTS_SAMPLE_RATE,
+                    sample_rate=config.TTS_SAMPLE_RATE,
                     on_playback_start=self._on_tts_start,
                     on_playback_end=self._on_tts_end,
                     cache=cache,
@@ -328,7 +324,7 @@ class VoiceLoop:
                 health.report(SPEECH, True, self._tts.backend_name)
             except Exception as exc:
                 self._tts = None
-                logger.warning("Синтезатор edge-tts недоступен (%s: %s).", type(exc).__name__, exc)
+                logger.warning("Синтезатор речи недоступен (%s: %s).", type(exc).__name__, exc)
                 health.report(SPEECH, False, f"синтез речи не запустился: {type(exc).__name__}")
             finally:
                 self._tts_ready.set()
@@ -346,7 +342,7 @@ class VoiceLoop:
             return
         if piper_tts.is_installed(voice):
             return  # файлы есть, но не загрузились: причина уже в журнале
-        piper_tts.install_in_background(voice, config.EDGE_TTS_SAMPLE_RATE, on_ready=self._tts.attach_piper)
+        piper_tts.install_in_background(voice, config.TTS_SAMPLE_RATE, on_ready=self._tts.attach_piper)
 
     def ensure_tts_initialized(self) -> None:
         if not self._tts_ready.is_set():
@@ -374,7 +370,7 @@ class VoiceLoop:
         self._tts.enqueue_segment(cleaned_sentence)
 
     def speak(self, text: str) -> None:
-        """Озвучивает итоговый ответ через edge-tts с жёсткой фильтрацией технических ошибок."""
+        """Озвучивает итоговый ответ с жёсткой фильтрацией технических ошибок."""
         self.ensure_tts_initialized()
         safe_text = filter_reply_for_tts(text)
         if safe_text and self._tts is not None and not self._stop.is_set():
@@ -463,36 +459,6 @@ class VoiceLoop:
             self._flush_audio()
         events.activity.set_exclusive("mic", enabled)
         logger.info("Микрофон %s.", "включён" if enabled else "выключен")
-
-    def _init_wake_word(self) -> None:
-        """Локальный детектор «Джарвис» (config.VOICE_LOCAL_WAKE_WORD). Модель при первом запуске качается в фоне."""
-        if not config.VOICE_LOCAL_WAKE_WORD:
-            return
-        if not wake_word.dependencies_available():
-            logger.warning("Локальное слово «Джарвис» выключено: не установлен пакет vosk (pip install vosk).")
-            return
-        if wake_word.is_installed():
-            self._wake_detector = wake_word.create()
-        else:
-            wake_word.install_in_background(self._attach_wake_detector)
-
-    def _attach_wake_detector(self, detector: wake_word.WakeWordDetector) -> None:
-        self._wake_detector = detector
-        logger.info("Локальное слово «Джарвис» включено: фоновая речь больше не уходит в облако.")
-
-    def _should_skip_cloud(self, audio: np.ndarray, overlapped: bool) -> bool:
-        """True — во фразе не слышно «Джарвис» и она не прозвучала сразу после ответа: в облако не шлём."""
-        detector = self._wake_detector
-        if detector is None:
-            return False
-        followup = time.monotonic() < self._active_until
-        if not wake_word.should_check_locally(followup_active=followup, overlapped=overlapped):
-            return False
-        try:
-            return not detector.heard(audio)
-        except Exception:
-            logger.exception("Сбой локального детектора «Джарвис» — отправляю фразу как раньше")
-            return False
 
     def _on_timer_event(self, event: events.Event) -> None:
         """Сработавший таймер или напоминание Джарвис произносит вслух (после текущей фразы)."""
@@ -661,6 +627,7 @@ class VoiceLoop:
 
         if overlapped:
             self._duck(True)
+        warm_up_connection()  # пока пользователь договаривает, соединение с Groq уже откроется
         frames = list(pre_roll)
         silence_blocks_needed = max(1, int(END_SILENCE_SEC / FRAME_SEC))
         max_blocks = max(1, int((BARGE_IN_MAX_PHRASE_SEC if overlapped else MAX_PHRASE_SEC) / FRAME_SEC))
@@ -1013,7 +980,6 @@ class VoiceLoop:
     def _run(self) -> None:
         try:
             self._init_tts()
-            self._init_wake_word()
             self._noise_floor = self._calibrate()
             self.play_startup_greeting(wait=True)
             self._precache_phrases()
@@ -1027,9 +993,6 @@ class VoiceLoop:
                     overlapped = self._last_phrase_overlapped
                     try:
                         if audio.size == 0 or (self._is_output_locked() and not overlapped):
-                            continue
-                        if self._should_skip_cloud(audio, overlapped):
-                            logger.info("(фоновая речь без «Джарвис» — в облако не отправляю)")
                             continue
 
                         text = self._transcribe_safely(audio, "Распознавание речи")

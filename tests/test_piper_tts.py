@@ -160,38 +160,30 @@ class FakeVoice:
 
 
 @pytest.fixture
-def no_network(monkeypatch):
+def no_sound(monkeypatch):
     monkeypatch.setattr(voice_engine.sd, "OutputStream", FakeStream)
-    calls = {"edge": 0}
-
-    async def edge(*args, **kwargs):
-        calls["edge"] += 1
-        raise voice_engine.EdgeTTSUnavailable("нет звука за 3 с")
-
-    monkeypatch.setattr(voice_engine.EdgeTTSVoiceEngine, "_fetch_mp3_async", edge)
-    return calls
 
 
-def test_piper_is_the_main_voice_without_internet(no_network, tmp_path):
+def test_piper_is_the_main_voice(no_sound, tmp_path):
     piper, windows = FakeVoice("Piper (ru_RU-ruslan-medium)"), FakeVoice("Fake Pavel")
-    eng = voice_engine.EdgeTTSVoiceEngine(cache=PhraseCache(tmp_path), local_voice=windows, piper=piper)
+    eng = voice_engine.VoiceEngine(cache=PhraseCache(tmp_path), local_voice=windows, piper=piper)
     try:
         assert eng.backend_name.startswith("Piper (ru_RU-ruslan-medium)")
-        assert "Fake Pavel" in eng.backend_name and "edge-tts" not in eng.backend_name
+        assert eng.backend_name.endswith("запасной: голос Windows (Fake Pavel)")
         eng.speak("Да, слушаю. Открываю браузер.")
         assert eng.wait_until_done(timeout=5)
         eng.speak("Да, слушаю.")
         assert eng.wait_until_done(timeout=5)
         assert [t for t, _ in piper.texts] == ["Да, слушаю.", "Открываю браузер."], "повтор из кэша"
         assert piper.texts[0][1] == 5, "скорость +5% передаётся Piper"
-        assert windows.texts == [] and no_network["edge"] == 0, "edge-tts не нужен вовсе"
+        assert windows.texts == []
     finally:
         eng.stop()
 
 
-def test_broken_piper_falls_back_to_windows(no_network):
+def test_broken_piper_falls_back_to_windows(no_sound):
     piper, windows = FakeVoice("Piper", fail=True), FakeVoice("Fake Pavel")
-    eng = voice_engine.EdgeTTSVoiceEngine(local_voice=windows, piper=piper)
+    eng = voice_engine.VoiceEngine(local_voice=windows, piper=piper)
     try:
         eng.speak("Проверка связи.")
         assert eng.wait_until_done(timeout=5)
@@ -200,11 +192,11 @@ def test_broken_piper_falls_back_to_windows(no_network):
         eng.stop()
 
 
-def test_downloaded_piper_takes_over(no_network):
+def test_downloaded_piper_takes_over(no_sound):
     windows = FakeVoice("Fake Pavel")
-    eng = voice_engine.EdgeTTSVoiceEngine(local_voice=windows)
+    eng = voice_engine.VoiceEngine(local_voice=windows)
     try:
-        assert eng.backend_name.startswith("edge-tts")
+        assert eng.backend_name.startswith("голос Windows")
         eng.speak("Пока качается голос.")
         assert eng.wait_until_done(timeout=5)
         assert len(windows.texts) == 1

@@ -19,8 +19,6 @@ VOLUME_STEP = 1.25  # «громче» = ×1.25
 VOLUME_MIN_LEVEL = -4  # 1.25 ** -4 ≈ 0.41
 VOLUME_MAX_LEVEL = 2  # 1.25 ** 2 ≈ 1.56
 
-VOICE_ACTIONS: tuple[str, ...] = ("faster", "slower", "louder", "quieter", "reset")
-
 
 def parse_rate_pct(rate: str) -> int:
     """'+5%' -> 5, '-10%' -> -10. Нераспознанное значение — 0."""

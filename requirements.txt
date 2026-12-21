@@ -5,22 +5,16 @@ httpx>=0.27.0
 # Безопасное хранение API-ключей в системном Диспетчере учётных данных Windows
 keyring>=25.0.0
 
-# Управление системой и аудио Windows (для tools.py)
+# Управление системой и аудио Windows (tools.py), голос Windows (windows_tts.py)
 psutil>=5.9.0
 pycaw>=20240210
 comtypes>=1.4.0
 
-# Голосовой режим (voice.py / voice_engine.py): запись с микрофона, нейросетевой синтез edge-tts и декодирование аудио
+# Голосовой режим (voice.py / voice_engine.py): запись с микрофона, вывод звука и чтение чисел словами
 sounddevice>=0.4.6
 numpy>=1.26
-edge-tts>=7.0.0
-aiohttp>=3.9
 num2words>=0.5.13
-miniaudio>=1.59
 
-# Необязательно: локальное слово «Джарвис» без отправки фоновой речи в облако
-# (включается config.VOICE_LOCAL_WAKE_WORD = True)
-# vosk>=0.3.45
 # Основной голос без интернета (piper_tts.py): нейросеть Piper и перевод текста в фонемы
 sherpa-onnx>=2.0.3
 espeakng-loader>=0.2.4

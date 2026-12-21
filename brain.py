@@ -14,7 +14,7 @@ from typing import Any, Callable
 import httpx
 import keyring
 from keyring.errors import KeyringError
-from openai import OpenAI
+from openai import DefaultHttpxClient, OpenAI
 
 import config
 import events
@@ -33,6 +33,11 @@ BASE_URL: str = config.GROQ_BASE_URL
 MODEL_ID = config.LLM_MODEL_ID
 
 API_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
+# httpx по умолчанию закрывает простаивающее соединение через 5 с, и почти каждая голосовая
+# команда платила за новое подключение к Groq (TCP + TLS): распознавание занимало 1–2,4 с
+# вместо 0,3–0,5 с. Держим соединение дольше и прогреваем его, пока пользователь говорит.
+API_KEEPALIVE_SEC: float = 120.0
+WARM_UP_MIN_INTERVAL_SEC: float = 3.0
 TURN_BUDGET_SEC: float = 45.0
 
 MAX_TOOL_ITERATIONS: int = 5
@@ -565,8 +570,46 @@ def get_ai_client() -> OpenAI:
             base_url=BASE_URL,
             timeout=API_TIMEOUT,
             max_retries=1,
+            http_client=DefaultHttpxClient(
+                limits=httpx.Limits(
+                    max_connections=100,
+                    max_keepalive_connections=20,
+                    keepalive_expiry=API_KEEPALIVE_SEC,
+                ),
+            ),
         )
     return _ai_client
+
+
+_warm_up_lock = threading.Lock()
+_last_warm_up = 0.0
+
+
+def warm_up_connection() -> None:
+    """В фоне открывает соединение с Groq заранее (лёгкий запрос списка моделей).
+
+    Зовётся, когда пользователь только начал говорить: подключение успевает установиться,
+    пока он договаривает, и распознавание с ответом ИИ идут по уже готовому соединению.
+    Ничего не делает, пока клиент ещё не создан (ключа может не быть) и не чаще раза в
+    WARM_UP_MIN_INTERVAL_SEC.
+    """
+    global _last_warm_up
+    client = _ai_client
+    if client is None:
+        return
+    with _warm_up_lock:
+        now = time.monotonic()
+        if now - _last_warm_up < WARM_UP_MIN_INTERVAL_SEC:
+            return
+        _last_warm_up = now
+
+    def worker() -> None:
+        try:
+            client.with_options(timeout=5.0, max_retries=0).models.list()
+        except Exception as exc:
+            logger.debug("Прогрев соединения с Groq не удался (%s: %s).", type(exc).__name__, exc)
+
+    threading.Thread(target=worker, name="jarvis-groq-warmup", daemon=True).start()
 
 
 def preload_recent_history_from_disk(max_recent: int = 6) -> None:

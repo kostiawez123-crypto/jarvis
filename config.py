@@ -41,16 +41,16 @@ LOG_BACKUP_COUNT: int = 2
 LOG_ENCODING: str = "utf-8"
 LOG_LEVEL: str = "INFO"
 
-# Нейросетевой синтез речи edge-tts (чистый голос без фильтров и предзаписанных клипов)
-EDGE_TTS_VOICE: str = "ru-RU-DmitryNeural"
-EDGE_TTS_RATE: str = "+5%"
-EDGE_TTS_PITCH: str = "-2Hz"
-EDGE_TTS_SAMPLE_RATE: int = 24_000
-# Сколько кусков ответа синтезировать одновременно (заранее, пока звучит текущий).
-# Больше 2 не ставьте: на частые параллельные соединения edge-tts отвечает обрывами.
+# Синтез речи: скорость по умолчанию (её меняют голосом: «говори быстрее») и частота звука
+TTS_RATE: str = "+5%"
+TTS_SAMPLE_RATE: int = 24_000
+# Сколько кусков ответа синтезировать одновременно (заранее, пока звучит текущий)
 TTS_SYNTH_CONCURRENCY: int = 2
 # Пауза между предложениями внутри одного ответа, сек
 TTS_INTER_SENTENCE_PAUSE_SEC: float = 0.12
+# Сколько секунд держать звуковое устройство открытым после фразы. Если ИИ дошлёт следующее
+# предложение раньше, оно зазвучит без повторного открытия звуковой карты (это 50–200 мс)
+TTS_STREAM_IDLE_CLOSE_SEC: float = 2.0
 # Кэш озвученных коротких фраз: звучат мгновенно и без интернета. None — кэш выключен
 TTS_CACHE_DIR: Path | None = BASE_DIR / "tts_cache"
 TTS_CACHE_MAX_FILES: int = 300
@@ -59,16 +59,12 @@ TTS_CACHE_MAX_FILES: int = 300
 # Русские голоса: ru_RU-ruslan-medium (мужской; набор записей разрешён только для
 # некоммерческого использования), ru_RU-dmitri-medium и ru_RU-denis-medium (мужские,
 # CC0 — можно где угодно), ru_RU-irina-medium (женский). Пустая строка — Piper выключен,
-# тогда говорит edge-tts, а при сбое — голос Windows.
+# тогда говорит голос Windows.
 TTS_PIPER_VOICE: str = "ru_RU-ruslan-medium"
 TTS_VOICES_DIR: Path = Path(os.environ.get("LOCALAPPDATA") or BASE_DIR) / "Jarvis" / "voices"
-# Запасной голос без интернета (встроенный синтез Windows), если остальные не сработали
+# Запасной голос (встроенный синтез Windows): пока Piper не скачан или если он не справился
 TTS_LOCAL_FALLBACK: bool = True
 TTS_LOCAL_VOICE: str = "Pavel"  # часть имени голоса Windows: "Pavel" (мужской) или "Irina"
-# Если edge-tts не прислал звук за это время, фраза сразу озвучивается запасным голосом
-EDGE_TTS_FIRST_AUDIO_TIMEOUT_SEC: float = 3.0
-# После сбоя edge-tts не трогаем столько секунд, затем тихо проверяем его в фоне
-EDGE_TTS_RETRY_AFTER_SEC: float = 180.0
 # Скорость и громкость, заданные голосом («говори быстрее», «тише»), хранятся здесь
 VOICE_SETTINGS_PATH: Path = BASE_DIR / "voice_settings.json"
 # Короткие звуковые сигналы: «принял команду» и тихий «тик», пока ИИ думает
@@ -91,14 +87,6 @@ VOICE_FOLLOWUP_SEC: float = 15.0
 VOICE_BARGE_IN: bool = True
 # Громкость Джарвиса (доля от обычной), пока поверх его ответа звучит чей-то голос
 VOICE_BARGE_IN_DUCK_GAIN: float = 0.3
-# Локальное слово «Джарвис» (wake_word.py): фраза уходит в Groq, только если в ней слышно обращение
-# (или она прозвучала сразу после ответа). Нужен пакет vosk (pip install vosk); модель около 45 МБ
-# скачивается сама при первом запуске. Выключено, пока не проверено на вашем голосе и микрофоне.
-VOICE_LOCAL_WAKE_WORD: bool = False
-WAKE_MODEL_NAME: str = "vosk-model-small-ru-0.22"
-WAKE_MODELS_DIR: Path = Path(os.environ.get("LOCALAPPDATA") or BASE_DIR) / "Jarvis" / "wake"
-# Как модель может услышать «Джарвис». Слова, которых нет в словаре модели, пропускаются (см. журнал).
-WAKE_WORD_VARIANTS: tuple[str, ...] = ("джарвис", "джервис", "жарвис", "ярвис", "джарвиз", "дарвис")
 # Писать в лог время распознавания, первого звука и пауз между фразами
 VOICE_TIMING_LOGS: bool = True
 

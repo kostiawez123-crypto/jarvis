@@ -84,6 +84,8 @@ FRAME_SAMPLES = int(STT_SAMPLE_RATE * FRAME_SEC)
 PRE_ROLL_SEC = 0.45
 START_BLOCKS = 4
 END_SILENCE_SEC = 0.70
+# С Silero конец фразы виден надёжнее (шум не тянет запись), поэтому ждём тишину короче
+END_SILENCE_SEC_VAD = 0.55
 MIN_VOICE_SEC = 0.50
 MIN_SPEECH_BLOCKS = math.ceil(MIN_VOICE_SEC / FRAME_SEC)
 MIN_PHRASE_SEC = 0.50
@@ -744,7 +746,7 @@ class VoiceLoop:
             self._duck(True)
         warm_up_connection()  # пока пользователь договаривает, соединение с Groq уже откроется
         frames = list(pre_roll)
-        silence_blocks_needed = max(1, int(END_SILENCE_SEC / FRAME_SEC))
+        silence_blocks_needed = max(1, round((END_SILENCE_SEC_VAD if use_vad else END_SILENCE_SEC) / FRAME_SEC))
         max_blocks = max(1, int((BARGE_IN_MAX_PHRASE_SEC if overlapped else MAX_PHRASE_SEC) / FRAME_SEC))
         silent = 0
         speech_blocks = loud_run

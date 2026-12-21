@@ -139,6 +139,24 @@ def test_phrase_ends_on_noise_without_voice(loop):
     assert 0 < audio.size < 2.5 * voice.STT_SAMPLE_RATE
 
 
+def test_phrase_ends_sooner_with_vad(loop):
+    # С Silero конец фразы надёжен, поэтому тишину после неё ждём короче (0,55 с вместо 0,7 с)
+    speech, silence = 30, 40
+    loop._vad = _BlockVad([True] * speech + [False] * silence)
+    _feed(loop, [0.03] * speech + [0.0005] * silence)
+    assert _record(loop, sec=5).size > 0
+    waited = silence - loop._audio_q.qsize()
+    assert waited == round(voice.END_SILENCE_SEC_VAD / voice.FRAME_SEC)
+
+
+def test_phrase_end_without_vad_waits_longer(loop):
+    speech, silence = 30, 40
+    _feed(loop, [0.03] * speech + [0.0005] * silence)
+    assert _record(loop, sec=5).size > 0
+    waited = silence - loop._audio_q.qsize()
+    assert waited == round(voice.END_SILENCE_SEC / voice.FRAME_SEC)
+
+
 def test_broken_vad_falls_back_to_loudness(loop):
     class Broken(_BlockVad):
         def is_speech(self, block):

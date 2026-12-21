@@ -110,10 +110,13 @@ LLM_REASONING_EFFORT: str | None = "low"
 #   "off"      — только Groq.
 # Модель (около 163 МБ) скачивается сама при первом запуске, в памяти занимает около 300 МБ.
 # Пока она качается и загружается, распознаёт Groq — даже в режиме "always".
-STT_LOCAL_MODE: str = "fallback"
+# По умолчанию "always": на компьютере фраза в 2–4 с распознаётся за 0,1–0,2 с, а через Groq —
+# за 0,3–0,5 с плюс скачки при плохой связи; GigaAM к тому же сильнее Whisper на русском.
+STT_LOCAL_MODE: str = "always"
 STT_LOCAL_MODEL: str = "sherpa-onnx-nemo-ctc-punct-giga-am-v3-russian-2025-12-16"
 STT_LOCAL_MODELS_DIR: Path = Path(os.environ.get("LOCALAPPDATA") or BASE_DIR) / "Jarvis" / "asr"
-STT_LOCAL_THREADS: int = 2
+# Потоки процессора для распознавания: 4 вдвое быстрее одного, дальше выигрыша почти нет
+STT_LOCAL_THREADS: int = max(1, min(4, (os.cpu_count() or 2) // 2))
 
 # Зрение (vision.py): снимок экрана или кадр с веб-камеры смотрит модель Groq, понимающая
 # картинки (основная модель понимает только текст). Снимки на диск не сохраняются.

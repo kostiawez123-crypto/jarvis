@@ -1,7 +1,7 @@
 """Кэш озвученных фраз на диске.
 
 Короткие фразы («Слушаю вас.», приветствия, «Операция отменена.») синтезируются один раз,
-а потом звучат мгновенно и даже без интернета. Ключ кэша включает голос, скорость и высоту,
+а потом звучат мгновенно и даже без интернета. Ключ кэша включает голос и скорость,
 поэтому после «говори быстрее» фразы перезаписываются уже с новой скоростью.
 """
 
@@ -38,8 +38,8 @@ class PhraseCache:
         return not self._disabled and 0 < len(text.strip()) <= self.max_chars
 
     @staticmethod
-    def make_key(text: str, voice: str, rate: str, pitch: str, sample_rate: int) -> str:
-        raw = f"{voice}|{rate}|{pitch}|{int(sample_rate)}|{text.strip()}"
+    def make_key(text: str, voice: str, rate: str, sample_rate: int) -> str:
+        raw = f"{voice}|{rate}|{int(sample_rate)}|{text.strip()}"
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
     def _path(self, key: str) -> Path:

@@ -1,7 +1,7 @@
 """Запасной голос без интернета: встроенный синтез речи Windows (SAPI, голоса OneCore).
 
-Используется, когда edge-tts не отвечает. Фраза готовится за 50–300 мс прямо на
-компьютере, поэтому Джарвис не молчит десятки секунд в ожидании сервиса Microsoft.
+Говорит, пока основной голос Piper ещё не скачан или если он не справился с фразой.
+Фраза готовится за 50–300 мс прямо на компьютере.
 
 Голоса OneCore («Microsoft Pavel», «Microsoft Irina») есть в русской Windows 10/11.
 Все обращения к COM идут из одного выделенного потока: объекты SAPI нельзя
@@ -26,12 +26,12 @@ SAPI_VOICES_KEY = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices"
 # SpeechAudioFormatType: на каждую частоту 4 формата (8 бит моно/стерео, 16 бит моно/стерео)
 _SAPI_FORMAT_16BIT_MONO = {8_000: 6, 11_025: 10, 12_000: 14, 16_000: 18, 22_050: 22, 24_000: 26, 44_100: 34, 48_000: 38}
 _SAPI_RATE_STEP = 3 ** 0.1  # шаг SAPI Rate: +10 — втрое быстрее, -10 — втрое медленнее
-_SAPI_BASE_RATE = 1  # голоса Windows по умолчанию говорят медленнее голосов edge-tts
+_SAPI_BASE_RATE = 1  # голоса Windows по умолчанию говорят медленновато
 _TARGET_PEAK = 0.9
 
 
 def sapi_rate_for(rate_pct: int) -> int:
-    """Переводит скорость edge-tts в процентах (+5, -20, ...) в шкалу SAPI от -10 до 10."""
+    """Переводит скорость в процентах (+5, -20, ...) в шкалу SAPI от -10 до 10."""
     factor = max(0.34, 1.0 + rate_pct / 100.0)
     return max(-10, min(10, _SAPI_BASE_RATE + round(math.log(factor) / math.log(_SAPI_RATE_STEP))))
 
@@ -107,7 +107,7 @@ class WindowsSpeech:
         pcm = raw.astype(np.float32) / 32768.0
         peak = float(np.max(np.abs(pcm))) if pcm.size else 0.0
         if peak > 1e-4:
-            pcm *= np.float32(_TARGET_PEAK / peak)  # громкость как у edge-tts
+            pcm *= np.float32(_TARGET_PEAK / peak)  # громкость как у основного голоса
         return pcm
 
     def synthesize(self, text: str, rate_pct: int = 0, timeout: float = 15.0) -> np.ndarray:

@@ -2,7 +2,8 @@
 
 Пока Джарвис говорит, микрофон не глушится. Фраза, услышанная поверх ответа:
   • «Джарвис, …» — ответ обрывается, и выполняется новая команда;
-  • «стоп», «хватит», «Джарвис, замолчи» и т. п. — ответ просто обрывается;
+  • «стоп», «хватит», «Джарвис, замолчи» и т. п. — ответ просто обрывается, в том числе
+    когда просьба длиннее: «да молчи уже, пожалуйста, закрой сеанс»;
   • всё остальное (разговор в комнате, телевизор) ответ не прерывает.
 
 Если в микрофон всё же попадает голос самого Джарвиса (колонки без эхоподавления),
@@ -13,6 +14,7 @@ Whisper распознает его же слова. Такие слова от�
 from __future__ import annotations
 
 import collections
+import re
 import time
 from dataclasses import dataclass
 
@@ -46,6 +48,11 @@ STOP_FILLERS: frozenset[str] = frozenset({
     "ну", "все", "всё", "ладно", "так", "давай", "пожалуйста", "окей", "ок", "ok", "спасибо", "уже",
 })
 MAX_STOP_PHRASE_WORDS = 4
+# Слова, с которых может начинаться просьба замолчать: «да молчи уже», «эй, хватит»
+LEAD_FILLERS: frozenset[str] = STOP_FILLERS | {"да", "эй", "ой", "слушай", "блин", "же"}
+# Фраза, которая начинается со «стоп»-слова, длиннее этого — уже не просьба замолчать, а рассказ
+MAX_STOP_REQUEST_WORDS = 10
+_TOKEN_RE = re.compile(r"[а-яёa-z]+(?:-[а-яёa-z]+)*")
 
 # Слова, услышанные от самого Джарвиса за это время, считаются эхом
 ECHO_MEMORY_SEC = 25.0
@@ -70,6 +77,30 @@ def is_stop_phrase(text: str) -> bool:
     stop = {w.replace("ё", "е") for w in STOP_WORDS}
     fillers = {w.replace("ё", "е") for w in STOP_FILLERS}
     return any(w in stop for w in words) and all(w in stop or w in fillers for w in words)
+
+
+def is_stop_request(text: str) -> bool:
+    """Просьба замолчать: короткая фраза из одних «стоп»-слов (is_stop_phrase) или фраза,
+    которая с такого слова начинается: «да молчи уже, пожалуйста, закрой сеанс, я тебя прошу».
+
+    Не просьба: вопрос («стой, а где ключи?», «хватит ли денег»), «стоп-кран», длинный рассказ.
+    """
+    if is_stop_phrase(text):
+        return True
+    raw = (text or "").strip().lower()
+    if not raw or raw.endswith("?"):
+        return False
+    tokens = [t.replace("ё", "е") for t in _TOKEN_RE.findall(raw)]
+    if not tokens or len(tokens) > MAX_STOP_REQUEST_WORDS:
+        return False
+    stop = {w.replace("ё", "е") for w in STOP_WORDS}
+    lead = {w.replace("ё", "е") for w in LEAD_FILLERS}
+    i = 0
+    while i < len(tokens) and tokens[i] in lead:
+        i += 1
+    if i >= len(tokens) or tokens[i] not in stop:
+        return False
+    return i + 1 >= len(tokens) or tokens[i + 1] != "ли"
 
 
 class SpokenMemory:
@@ -119,12 +150,13 @@ def decide(text: str, spoken_words: set[str], wake_word_in) -> BargeInDecision:
     fresh = new_words_text(text, spoken_words)
     if not fresh:
         return BargeInDecision("ignore", "эхо собственного голоса")
+    question = (text or "").strip().endswith("?")
     addressed, command = wake_word_in(fresh)
     if addressed:
-        if is_stop_phrase(command):
+        if not question and is_stop_request(command):
             return BargeInDecision("stop", "обращение по имени и просьба замолчать")
         return BargeInDecision("command", "обращение по имени")
-    if is_stop_phrase(fresh):
+    if not question and is_stop_request(fresh):
         return BargeInDecision("stop", "просьба замолчать")
     if looks_like_echo(text, spoken_words):
         return BargeInDecision("ignore", "эхо собственного голоса")

@@ -679,6 +679,8 @@ class VoiceEngine:
         self._duck_gain = 1.0
         self._duck_applied = 1.0
         self._cues: dict[str, np.ndarray] = {}
+        # Получает каждый блок прямо перед выводом в колонки (эхоподавление в mic_cleanup.py)
+        self._playback_listener: Callable[[np.ndarray, int], None] | None = None
 
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, SYNTH_CONCURRENCY),
@@ -1065,6 +1067,20 @@ class VoiceEngine:
             return block * np.float32(target)
         return block
 
+    def set_playback_listener(self, listener: Callable[[np.ndarray, int], None] | None) -> None:
+        """listener(блок, частота) зовётся из потока воспроизведения перед выводом каждого блока."""
+        self._playback_listener = listener
+
+    def _write(self, stream: sd.OutputStream, block: np.ndarray) -> None:
+        listener = self._playback_listener
+        if listener is not None:
+            try:
+                listener(block, self.sample_rate)
+            except Exception:
+                self._playback_listener = None
+                logger.exception("Сбой передачи голоса в эхоподавление — дальше без него")
+        stream.write(block)
+
     def _play_pcm(self, pcm: np.ndarray, gen: int, is_cue: bool = False) -> None:
         block_samples = max(256, int(self.sample_rate * PLAYBACK_BLOCK_SEC))
         stream = self._ensure_stream()
@@ -1077,13 +1093,13 @@ class VoiceEngine:
         for start in range(0, pcm.size, block_samples):
             if self._abort_playback.is_set() or self._is_stale(gen):
                 return
-            stream.write(self._apply_duck(pcm[start : start + block_samples]))
+            self._write(stream, self._apply_duck(pcm[start : start + block_samples]))
 
         with self._state_lock:
             more_coming = self._unfinished_segments > 1
         tail_sec = INTER_SENTENCE_PAUSE_SEC if more_coming else END_TAIL_SEC
         if tail_sec > 0:
-            stream.write(np.zeros(int(self.sample_rate * tail_sec), dtype=np.float32))
+            self._write(stream, np.zeros(int(self.sample_rate * tail_sec), dtype=np.float32))
 
     def _wait_output_drained(self) -> None:
         """Ждёт, пока звуковая карта доиграет уже отданный ей звук, не закрывая устройство:

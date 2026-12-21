@@ -215,3 +215,30 @@ def test_phrase_ending_after_answer_goes_normal_way_but_echo_is_dropped(loop):
     loop._spoken.add(SAID)
     assert loop._handle_overlapped_phrase("Завтра ожидается дождь") == "ignored"
     assert loop._handle_overlapped_phrase("а послезавтра?") is None
+
+
+def test_echo_report_is_logged_once_after_reply(loop, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="voice")
+    loop._tts.speaking = False
+    # ответ Джарвиса: эхо в микрофоне, затем тишина после ответа
+    _feed(loop, [(0.004, True)] * 30 + [(0.0004, False)] * 10)
+    loop._record_phrase(deadline=voice.time.monotonic() + 0.5, barge_in=True)
+    reports = [r.getMessage() for r in caplog.records if "[перебивание]" in r.getMessage()]
+    assert len(reports) == 1
+    assert "без очистки звука" in reports[0]
+
+
+def test_speech_level_gate_report():
+    gate = barge_in.SpeechLevelGate()
+    assert gate.take_report(0.001) is None
+    for level in [0.01] * 20:
+        gate.observe(level)
+        gate.note(level)
+    gate.note(0.05)
+    echo, threshold, loudest = gate.take_report(0.001)
+    assert echo == pytest.approx(0.01)
+    assert threshold == pytest.approx(0.01 * barge_in.LEVEL_ECHO_FACTOR)
+    assert loudest == pytest.approx(0.05)
+    assert gate.take_report(0.001) is None

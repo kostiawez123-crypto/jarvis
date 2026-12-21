@@ -173,6 +173,23 @@ class SpeechLevelGate:
 
     def __init__(self, window_blocks: int = LEVEL_WINDOW_BLOCKS) -> None:
         self._levels: collections.deque[float] = collections.deque(maxlen=window_blocks)
+        # Для отчёта в журнале: самый громкий блок микрофона за текущий ответ Джарвиса
+        self._loudest = 0.0
+        self._noted = False
+
+    def note(self, rms: float) -> None:
+        """Блок микрофона, записанный, пока Джарвис говорит (и эхо, и голос пользователя)."""
+        self._loudest = max(self._loudest, float(rms))
+        self._noted = True
+
+    def take_report(self, base: float) -> tuple[float, float, float] | None:
+        """После ответа: (уровень эха, порог начала фразы, самый громкий блок); None — отчёт уже отдан."""
+        if not self._noted:
+            return None
+        report = (self.echo_level(), self.start_threshold(base), self._loudest)
+        self._loudest = 0.0
+        self._noted = False
+        return report
 
     def observe(self, rms: float) -> None:
         self._levels.append(float(rms))

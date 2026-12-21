@@ -29,6 +29,43 @@ def test_not_stop_phrases(phrase):
 
 
 @pytest.mark.parametrize(
+    "phrase",
+    [
+        "Да молчи уже, пожалуйста, закрой сеанс, я тебя прошу.",
+        "Эй, хватит болтать",
+        "Подожди, я сам посмотрю",
+        "Стоп, это не то",
+    ],
+)
+def test_longer_stop_requests(phrase):
+    assert barge_in.is_stop_request(phrase)
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "стоп-кран это что такое вообще",
+        "хватит ли денег на отпуск",
+        "Стой, а где мои ключи?",
+        "какая погода",
+        "мне надо, чтобы ты замолчал, когда я говорю по телефону с мамой и с братом",
+    ],
+)
+def test_not_stop_requests(phrase):
+    assert not barge_in.is_stop_request(phrase)
+
+
+def test_long_stop_request_interrupts_without_name():
+    spoken = _spoken("Сэр, мы обсуждали ваши запросы. Если хотите задать вопрос, дайте знать.")
+    phrase = "Да молчи уже, пожалуйста, закрой сеанс, я тебя прошу."
+    assert barge_in.decide(phrase, spoken, extract_wake_command).action == "stop"
+
+
+def test_question_with_stop_word_does_not_interrupt():
+    assert barge_in.decide("Стой, а где мои ключи?", _spoken(), extract_wake_command).action == "ignore"
+
+
+@pytest.mark.parametrize(
     "phrase, action",
     [
         ("Джарвис, стоп", "stop"),

@@ -88,7 +88,9 @@ BASE_SYSTEM_INSTRUCTION: str = (
     "подтверждении критических команд или с лёгкой иронией). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать уменьшительные, "
     f"панибратские или разговорные формы ({', '.join(f'«{n}»' for n in config.USER_NAME_FORBIDDEN_FORMS)}, «брат», «друг» и т.д.). "
     "Отвечай живо и по-разному "
-    "(«Да, слушаю», «На связи», «Готово», «До связи»).\n"
+    "(«Да, слушаю», «На связи», «Готово»). Не прощайся в конце ответа («До связи», «Всего доброго» "
+    "и т. п.): разговор продолжается. Прощайся, только если пользователь сам прощается или "
+    "завершает работу.\n"
     "4. Не начинай каждый ответ с приветствия, если диалог уже идет — отвечай сразу по сути.\n"
     "5. Пиши текст так, чтобы при озвучке он звучал живо и с естественными паузами: разделяй мысли "
     "запятыми, тире и точками, строй короткие и звучные фразы.\n"
@@ -612,6 +614,9 @@ def warm_up_connection() -> None:
     threading.Thread(target=worker, name="jarvis-groq-warmup", daemon=True).start()
 
 
+_FAREWELL_TAIL_RE = re.compile(r"\s*(?:До связи|Всего доброго)[.!]?\s*$", re.IGNORECASE)
+
+
 def preload_recent_history_from_disk(max_recent: int = 6) -> None:
     with _brain_lock:
         if chat_history:
@@ -622,7 +627,11 @@ def preload_recent_history_from_disk(max_recent: int = 6) -> None:
             return
         for msg in disk_history[-max_recent:]:
             if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
-                chat_history.append({"role": msg["role"], "content": str(msg["content"])})
+                content = str(msg["content"])
+                if msg["role"] == "assistant":
+                    # Старые ответы кончались «До связи.»: в истории это учило модель прощаться снова
+                    content = _FAREWELL_TAIL_RE.sub("", content) or content
+                chat_history.append({"role": msg["role"], "content": content})
         while chat_history and chat_history[0].get("role") != "user":
             chat_history.pop(0)
 

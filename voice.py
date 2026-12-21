@@ -1143,7 +1143,7 @@ class VoiceLoop:
             if barge_in.looks_like_echo(text, spoken):
                 logger.info("(эхо собственного голоса, пропускаю) %s", text)
                 return "ignored"
-            if barge_in.is_stop_phrase(extract_wake_command(text)[1]):
+            if barge_in.is_stop_request(extract_wake_command(text)[1]):
                 logger.info("Вы > %s (Джарвис уже замолчал)", text)
                 return "ignored"
             return None
